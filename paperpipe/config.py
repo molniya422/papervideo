@@ -1,6 +1,6 @@
 """paperpipe.config — 配置加载（内嵌默认 + 项目 paperpipe.yaml 覆盖）。"""
 from __future__ import annotations
-import json, os
+import copy, json, os
 
 DEFAULTS = {
     "mode": "auto",
@@ -30,47 +30,39 @@ def _deep_merge(base: dict, over: dict) -> dict:
     return out
 
 def load_config(root: str, run_dir: str | None = None, overrides: dict | None = None) -> dict:
-    cfg = dict(DEFAULTS)
-    for cand in [os.path.join(root, "paperpipe.yaml"), os.path.join(root, "paperpipe.json"),
-                 os.path.join(run_dir or "", "paperpipe.yaml"), os.path.join(run_dir or "", "paperpipe.json")]:
-        if cand and os.path.exists(cand):
-            with open(cand, "r", encoding="utf-8") as f:
-                txt = f.read()
-            if cand.endswith(".yaml"):
-                cfg = _deep_merge(cfg, _mini_yaml(txt))
-            else:
-                cfg = _deep_merge(cfg, json.loads(txt))
-    if overrides:
-        cfg = _deep_merge(cfg, overrides)
+    cfg = copy.deepcopy(DEFAULTS)
+    for directory in dict.fromkeys(d for d in (root, run_dir) if d):
+        for name in ("paperpipe.yaml", "paperpipe.json"):
+            cand = os.path.join(directory, name)
+            if os.path.isfile(cand):
+                with open(cand, encoding="utf-8-sig") as f:
+                    obj = _mini_yaml(f.read()) if name.endswith(".yaml") else json.load(f)
+                if not isinstance(obj, dict):
+                    raise ValueError(f"{cand} 顶层必须为映射")
+                cfg = _deep_merge(cfg, obj)
+    cfg = _deep_merge(cfg, overrides)
+    for key in ("limits", "publish", "render", "defaults", "reader_profile", "design", "qa"):
+        if key in cfg and not isinstance(cfg[key], dict):
+            raise ValueError(f"{key} 必须为配置映射")
+    retries = cfg["limits"]["retries"]
+    if type(retries) is not int or retries < 1:
+        raise ValueError("limits.retries 必须为正整数")
+    forbidden = cfg.get("design", {}).get("forbidden", [])
+    if not isinstance(forbidden, list) or not all(isinstance(item, str) for item in forbidden):
+        raise ValueError("design.forbidden 必须为字符串列表（每条一行）")
+    for key, field in (("render", "sources"), ("render", "command"), ("publish", "command")):
+        value = cfg.get(key, {}).get(field, [])
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise ValueError(f"{key}.{field} 必须为字符串列表，数字参数需加引号")
+    render = cfg.get("render", {})
+    if cfg.get("route") == "auto":
+        if render.get("mode") == "hyperframes" or render.get("command"):
+            cfg["route"] = "hyperframes"
+        elif render.get("composition"):
+            cfg["route"] = "remotion"
     return cfg
 
 def _mini_yaml(txt: str) -> dict:
-    """极简 YAML：仅支持两层嵌套映射与标量（够 defaults 用，避免引依赖）。"""
-    out: dict = {}
-    stack = [(-1, out)]
-    for raw in txt.splitlines():
-        line = raw.split("#", 1)[0].rstrip()
-        if not line.strip():
-            continue
-        indent = len(line) - len(line.lstrip())
-        key, _, val = line.strip().partition(":")
-        val = val.strip()
-        while stack and indent <= stack[-1][0]:
-            stack.pop()
-        parent = stack[-1][1]
-        if val == "":
-            parent[key] = {}
-            stack.append((indent, parent[key]))
-        else:
-            if val.startswith('"') and val.endswith('"'):
-                val = val[1:-1]
-            elif val.startswith("[") or val.startswith("{"):
-                # 行内数组/对象（如 render.command: ["npx", ...]）—— 复用注册表解析器
-                from .registry import _scalar as _reg_scalar
-                val = _reg_scalar(val)
-            elif val.replace(".", "", 1).isdigit():
-                val = float(val) if "." in val else int(val)
-            elif val.lower() in ("true", "false"):
-                val = val.lower() == "true"
-            parent[key] = val
-    return out
+    """与注册表共用 YAML 子集，支持设计器导出的多行列表、引号和注释。"""
+    from .registry import parse_yaml
+    return parse_yaml(txt)

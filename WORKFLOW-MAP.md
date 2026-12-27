@@ -6,106 +6,38 @@
 
 ---
 
-## 1. 一张图看懂
+## 1. 工作区分工
 
-```
-论文 PDF/arXiv
-   │
-   ▼
-┌─ paperpipe 执行器（python -m paperpipe，9 阶段 DAG）────────────────────┐
-│  intake → brief → acquire → xray → figures → render → qa → retro → publish │
-│  每阶段: plan/run/check/repair · 状态机 · 指纹缓存 · 人审门                  │
-└──────┬──────────────────────────────────────────────────────────────────┘
-       │ 调用
-       ▼
-┌─ 74 个技能（.zcode/skills/<name>/SKILL.md）─┐   ┌─ 4 个引擎检出（engines/）─┐
-│ 编排/解读/图解/成片/动效/QA/发布             │ + │ wise-motion 101 动效       │
-│ 强制调用矩阵 P0：不调不许交付               │   │ motion-lab 160 CSS 动效    │
-└─────────────────────────────────────────────┘   │ lieflat-code-video 商业片  │
-       │ 产出代码                                  │ hyperframes HTML→MP4       │
-       ▼                                          └────────────────────────────┘
-remotion-studio（Remotion 4 工作台，11 个 Composition）
-       │ npx remotion render
-       ▼
-output/<run-id>/5-video-final/final.mp4（渲染后执行器自动 audio_master+remux 产出）→ 6-review/ 复盘 → 发布
+```text
+paper-explain / paper-video 选择目标与技能
+    → .zcode/skills/ 提供制作方法
+    → 角色通过 handoff 交付产物和核查结论
+    → paperpipe 核对依赖、证据、审批和产物，并执行渲染与封装
+    → output/<run-id>/ 保存状态、凭据、交付物
 ```
 
-**成品实例**：`output/test-attention/` 下已有 EP02/EP03/EP04 三支成片（详见 §8）。
+`md` 获取和解读论文，`figures` 增加设计、brief 和图解。`video` 包括人工预览、成片、三项验收、复盘和人审。明确要求发布时才选 `publish`。阶段合同见 [contracts.yaml](paperpipe/registry/contracts.yaml)。
 
----
+## 2. 标准操作
 
-## 2. 怎么做：标准作业流程（两条路线）
+可直接使用 `/paper-video <PDF|arXiv|目录> [design.json]`。手动推进时从工作区根目录运行下列命令，后续步骤以状态和实际审核结论为准。
 
-### 路线甲 · paperpipe 自动化（推荐，已跑通 4 集）
-
-```bash
-cd papervideo
-
-# ① 建运行目录（--force 清空重建）
-python -m paperpipe init 1706.03762 --target video
-#    → 生成 output/<run-id>/paperpipe.yaml + 阶段子目录
-
-# ② 自动执行 DAG 到人工门（intake/brief/acquire/xray/figures 全自动，
-#    渲染停在预览门：hyperframes 路线未 preview --confirm 不渲成片）
-python -m paperpipe run --auto
-
-# ③ 渲染前人工预览 + 分类修改意见（十类：script/camera/transition/model/motion/
-#    layout/pacing/audio/dataviz/caption；全部 resolved 才许过审）
-python -m paperpipe preview                          # 预览包 → 浏览器逐章审看
-python -m paperpipe revise add --category camera --chapter 5 --wanted "…"
-python -m paperpipe preview --confirm                # 过审 → 渲染放行
-
-# ④ 中断后续跑（按输入指纹决定重跑范围，不清零失败历史）
-python -m paperpipe resume
-python -m paperpipe retry <stage>          # 显式重试单个失败阶段
-python -m paperpipe status --json          # 机器可读状态
-python -m paperpipe validate --target video # 检查组件/引擎/技能文件齐不齐
-
-# ⑤ QA 三验收分离：技术验收（执行器真实跑黑帧/冻结/布局审计）+ 内容验收
-#    （content-mapping-review receipt：数值→几何映射与轴同基准）+ 观看验收（时间码问题清单）
-
-# ⑥ 人审门（程序化核对 QA 通过/无占位符/lessons 规则/哈希绑定；复盘低分合法须附整改决定）
-python -m paperpipe review --confirm
-
-# ⑦ 发布（默认 dry-run 只出计划；--confirm 才置 upload_ready）
-python -m paperpipe publish --dry-run
-python -m paperpipe publish --confirm <run_id>
+```powershell
+python -X utf8 -m paperpipe init 1706.03762 --run-id demo --target video
+python -X utf8 -m paperpipe run --run-dir output/demo
+python -X utf8 -m paperpipe status --json --run-dir output/demo
 ```
 
-- agent 在每个阶段**照常调用对应技能**（design-intake、prompt-forge、paper-xray、
-  motion-lab/wise-motion、video-qa-frameproof…），paperpipe 负责：状态机、产物哈希、
-  失败重试、门禁检查 —— 见 `paperpipe/adapters.py:529` 的 `MANDATORY_SKILLS`（P0 门禁）。
-- 每个运行目录的标准结构：
+| 遇到的情况 | 操作 |
+|---|---|
+| 需要人或技能补充材料 | 查看 `next.reason` 和 `next.evidence_needed`，完成实际工作后用 `receipt` 登记产物。未选的可豁免项用 `decide --reason` |
+| 等待角色或证据过期 | `agents --stage <阶段>` → `handoff show <hid>` → 派发 → `handoff finish` 交回完整输出清单，见 [交接流程](WORKFLOW.md#handoff) |
+| 预览与修改 | `preview` → `preview --serve 8765` → `revise add/list/resolve` → 刷新预览，用户同意后 `preview --confirm` |
+| 恢复工作 | `resume` 推进到下个停点。修复失败原因后可 `retry <阶段>` |
+| 完成复盘 | 登记两份复盘文件，用户验收后 `review --confirm`，再 `resume` |
+| 用户明确要求发布 | `run --target publish` → 封面和发布复核 → `publish --dry-run`。明确授权上传后 `publish --confirm demo` |
 
-```
-output/<run-id>/
-├── paperpipe.yaml          # 运行配置（arxiv id / target / 路线 / 语速 / 编码参数）
-├── pipeline-state.json     # 唯一状态源（schema: paperpipe-state/1）
-├── run.log.jsonl           # 全部事件 + 环境摘要
-├── 0-brief/                # design-intake.md + brief.md
-├── paper_src/              # 1-acquire：arXiv TeX 源码 + Figures
-├── 2-xray/deep-read.md     # 深度解读（一切事实的唯一来源）
-├── 3-figures/              # 图解 HTML + 动效匹配登记表
-├── 4-video/                # narration.json / tts_build*.py / render-raw.mp4 / final.mp4
-├── 5-video-final/          # qa_report.json + publish_plan.json
-├── 6-review/               # retrospective.md + lessons.md
-└── *.py                    # tts_build / make_music（按集命名的构建脚本）
-```
-
-### 路线乙 · 手动技能流（不跑执行器时，顺序完全一致）
-
-```
-0 设计访谈 design-intake（AskUserQuestion 两轮 或 design-picker.html）
-0.5 提示词锻造 prompt-forge（三套方案 + XML brief + 禁止清单 + 8 分验收）
-1 获取 paper-download-arxiv-paper-source → paper_src/
-2 深读 paper-xray → 2-xray/deep-read.md
-3 图解+动效匹配 → 3-figures/（先查动效库，见 §6）
-4 成片 remotion-video → 4-video/（旁白先行→TTS→时间轴→渲染→编码）
-5 发布 paper-video-cover + paper-bilibili-uploader --dry-run
-6 复盘 video-retrospective → 6-review/（没复盘不算交付）
-```
-
-**没有 `0-brief/brief.md` 不得写代码、不得渲帧 —— 两条路线同此铁律。**
+表中命令前加 `python -m paperpipe`，末尾加 `--run-dir output/demo`。实际制作前先有设计合同和定稿 brief。
 
 ### 成片路线选择（阶段 4 内部）
 
@@ -113,8 +45,8 @@ output/<run-id>/
 |---|---|---|
 | A | `knowledge-explainer-skill` | 文稿→模板动画，1 分钟出片 |
 | B | `paper-to-beamer` + `paper-slides-to-video` | 学术幻灯片正式风 |
-| **C** | **`remotion-video`（本工作台）** | **科普/讲解交付，默认路线** |
-| D | `hyperframes`（引擎在 engines/） | 已有 HTML 动画页 → MP4 |
+| **C** | **`remotion-video`（本工作台）** | 定制讲解动画 |
+| D | `hyperframes`（引擎在 engines/） | `/paper-video` 默认，HTML 动画页 → MP4 |
 | E | `business-motion-film` / `product-launch-motion` / `lieflat-code-video` | 商业/产品发布短片 |
 
 ---
@@ -123,7 +55,7 @@ output/<run-id>/
 
 | 文件 | 是什么 |
 |---|---|
-| `WORKFLOW.md` | **工作流总纲**（§0 三原则 · §1-9 阶段 · §10 目录 · §10.5 大胆变换 · §11 排查 · §12 技能清单 · §13 速查 · §14 社媒切片 · §15 paperpipe · §16 强制调用矩阵） |
+| `WORKFLOW.md` | **工作流总纲**（§0 三原则 · §1-9 阶段 · §10 目录 · §10.5 大胆变换 · §11 排查 · §12 技能清单 · §13 速查 · §14 社媒切片 · §15 paperpipe · §16 按条件核验技能凭据） |
 | `README.md` | 技能套件说明（来源、目录结构、快速上手） |
 | `AGENTS.md` | agent 工作区规则（技能路由、强制阶段、产物约定） |
 | `WORKFLOW-MAP.md` | 本文（组件地图） |
@@ -132,30 +64,24 @@ output/<run-id>/
 
 ---
 
-## 4. 组件地图 · paperpipe 执行器（`paperpipe\`，v2.0.0，约 2000 行 + 注册表）
+## 4. 组件地图 · paperpipe 执行器
 
-| 文件 | 行数 | 职责 |
-|---|---|---|
-| `paperpipe\registry.py` | 249 | **单一注册表加载器**：自研 YAML 子集解析（零依赖）；routes/skills/agents/contracts 查询；validate_registry（含与本地技能目录双向差集） |
-| `paperpipe\registry\routes.yaml` | — | 9 条用户意图路由（唯一事实源）：target/终止阶段/必选技能 |
-| `paperpipe\registry\skills.yaml` | — | 74 技能注册：适用条件/输入/输出/禁止误用/可替代 |
-| `paperpipe\registry\agents.yaml` | — | 14 个子智能体角色：触发条件/输入输出/并行规则/禁写文件 |
-| `paperpipe\registry\contracts.yaml` | — | 阶段合同：requires/条件技能（七字段：trigger·trigger_when 触发谓词·hard 硬触发·required_output·acceptance·on_fail·optional）/机器门/人工门/子智能体/handoff_plan；target 终止阶段 md→xray · figures→figures · video→qa · publish→publish |
-| `paperpipe\cli.py` | 560 | 14 命令：init/run(--stage 拓扑+前置)/resume/retry(前置门禁)/status(legacy 打标)/validate(注册表驱动)/review/publish(双门)/agents(波次)/handoff(信封)/decide(路由决策)/receipt(技能凭据)/preview(预览包)/revise(分类意见)；`_safe_run_dir()` 路径安全 |
-| `paperpipe\runner.py` | 220 | DAG 执行 v2：requires 前置检查（skipped_by_prerequisite 审计并停止）、waiting_*/failed_* 停下游、not_applicable、指纹缓存（stage+版本+config+输入哈希+上游指纹）、transient 退避 |
-| `paperpipe\adapters.py` | ~1060 | 9 阶段适配器（run/check 返回 passed/waiting_for_agent/waiting_for_human）；渲染端到端（audio_master+remux→5-video-final/final.mp4）；Blender 丢帧检测；风格帧小样门；validate_review（六维+证据+低分整改决定+写回目标）；Publish 双门（confirmed+哈希+封面+回执） |
-| `paperpipe\receipts.py` | ~300 | **调用凭据**：write_skill/tool/agent_receipt + route-decisions + verify_stage（存在/注册/产物/哈希/触发谓词/硬触发）+ verify_chosen_artifacts（占位符归一）+ verify_triggered_acceptance（brief 落点） |
-| `paperpipe\handoff.py` | 119 | 子智能体交接信封：request/input-manifest/response/output-manifest/failure；状态流 pending→running→waiting_for_review→passed/failed；哈希防篡改 |
-| `paperpipe\state.py` | 165 | 状态机（schema paperpipe-state/3）：8 状态、warnings 独立列表、audit trail、register_artifact 路径安全、legacy 识别（/1、/2 冻结只读） |
-| `paperpipe\config.py` | 72 | paperpipe.yaml 配置解析（mini-YAML） |
-| `paperpipe\util.py` | 130 | `FileLock` 心跳锁、原子写、sha256、env_summary |
-| `paperpipe\tests\` | 10 套件 | test_gates(18) · test_receipts(13) · test_handoff(15) · test_dispatch(17) · test_preview(17) · test_review_publish(13) · test_regressions(23) · test_penetration(14) · test_scenarios(31) · test_triggers(68)，共 229 项全绿；`python -X utf8 -m paperpipe.tests.<名>` |
-| `assets\lib3d\lib3d.js` | 规范源 | 3D 共享库唯一事实源（各 run 的 hf/assets/vendor/lib3d.js 由它复制）：initScene(toneMapping ACES)/labelLayer 标注层/bars3d pitch 自适应/**gauge3dSet 值→角度唯一映射**（Batch3 欠账已清）；修复一律改这里再同步，禁止只改 run 内拷贝 |
+以下路径相对 `paperpipe/`。运行 `python -X utf8 -m paperpipe validate --target video` 可查看当前注册总数与目标依赖。
 
-**8 种阶段状态**：`pending / running / waiting_for_agent / waiting_for_human / passed / not_applicable / failed_retryable / failed_permanent`
-（waiting_\* 与 failed_\* 停止下游；not_applicable=target 不含；warn/blocked 语义废除）
-
----
+| 文件 | 用途 |
+|---|---|
+| `registry/routes.yaml`、`registry/skills.yaml` | 意图、目标与注册技能。与技能目录和 `pack/paper-explain-skills-pack.json` 对账 |
+| `registry/agents.yaml`、`registry/contracts.yaml` | 角色职责、技能、依赖、生产文件、条件与验收规则 |
+| `registry.py`、`config.py` | YAML 子集解析、注册关系与循环检查、配置合并、渲染路线 |
+| `cli.py`、`__main__.py` | 初始化、状态与下一步、续跑、派发、凭据、预览、复盘、发布 |
+| `runner.py`、`state.py`、`util.py` | 依赖、运行锁、阶段哈希、审计、原子写、日志追加、输入识别 |
+| `dispatch.py`、`handoff.py`、`prompts/` | 派发波次、任务快照、角色提示词、产物归属与过期检查 |
+| `receipts.py`、`schemas.py` | 触发判定、技能与工具凭据、路由决定、产物结构检查 |
+| `adapters.py` | 九阶段执行与复验，含 Blender 帧检查、音视频封装、QA、复盘与发布 |
+| `preview.py` | 逐章预览、资产转台、意见账本、本地审批与确认失效 |
+| `tests/test_workflow.py`、`tests/test_script_suites.py` | CLI、配置、增量执行、归档解包与原脚本隔离运行 |
+| `tests/test_handoff_contract.py`、`tests/test_preview_integrity.py`、`tests/test_qa_acceptance.py` | 交接溯源、预览完整性、媒体与发布回归 |
+| 根目录 `pytest.ini` | 默认只收集工作流测试，避免引擎自带测试混入 |
 
 ## 5. 组件地图 · 技能库（74 个，`.zcode\skills\<name>\SKILL.md`）
 
@@ -219,12 +145,12 @@ output/<run-id>/
 | `engines\motion-lab\` | 12MB | Motion.Lab：160 CSS/JS 动效（索引数据 `data\effects.ts`）+ 48 模板 + Next.js 交互实验室 | 单文件预览 `motion-lab-showcase.html`；`npm run dev` 起实验室 |
 | `engines\lieflat-code-video\` | 411KB | 产品发布片 Remotion Starter（重媒体已裁剪）：`starter\src\kit\` 12 模块（motion.ts / springs.tsx / transitions.tsx / timeline.ts / lens.tsx / type.tsx / surfaces.tsx / motion-blur.tsx / clock.tsx / fonts.ts / props.tsx / index.ts） | `lens\lens-reference.html` 镜头语言参考；`starter\` 可独立 npm install 渲染 |
 | `engines\code-animation-prompts\` | 76MB | 341 种代码动画风格（193 静帧 + 341 份提示词含 Canvas 参考实现 `S.<id>(c,w,h,t,s)`）+ 离线挑选器 `assets/library/风格挑选.html` + `references/catalog.json` | `python scripts/styles.py search 粒子` · `show B3` · `list --series Z`；`scripts/render_video.py` |
-| `engineslender-pipeline\` | — | Blender 5.2.4 LTS 离线渲染管线：测试脚本 + 输出目录 | `blender.exe --background --factory-startup --python script.py`；EEVEE/Cycles |
+| `engines\blender-pipeline\` | — | Blender 5.2.4 LTS 离线渲染管线：测试脚本 + 输出目录 | `blender.exe --background --factory-startup --python script.py`；EEVEE/Cycles |
 | `engines\hyperframes\` | 338MB | HyperFrames monorepo（HTML→确定性 MP4）：CLI / Studio / registry / skills | `npx hyperframes --help`；路线 D 渲染底座 |
 
 **动效库匹配流程（每章动效动手前必做，结果登记进 3-figures）**：
 
-1. Remotion 组件动效 → `node engines/wise-motion/scripts/match.mjs "<动作描述>"`；
+1. 用户明确要求使用 Wise Motion 时，Remotion 组件动效 → `node engines/wise-motion/scripts/match.mjs "<动作描述>"`；
 2. 网页/CSS 动效 → 查 `.zcode/skills/motion-lab/SKILL.md` 索引表 → 读 `references/effects/<id>.md` 拿源码；
 3. 命中 → `export.mjs` 导出改造（注意：导出组件 import 路径需改为相对 `src/halftone/`）；
 4. 未命中 → 手写，并在登记表标注缺口理由；
@@ -304,7 +230,7 @@ npx remotion render <Comp> out/v.mp4 --concurrency=4
 | `pack\make-pack.ps1` | 打包脚本 v2（ASCII 消息防 GBK 解析错乱）：**自检1** 本地↔manifest 双向差集 + 每技能 SKILL.md；**自检2** zip 回读（条目/技能数/无排除物）；**自检3** 工作区包在临时目录跑 `python -X utf8 -m paperpipe --help` + `validate --target md` |
 | `paper-explain-skills-pack.zip`（根目录） | **技能包** 19.5MB：74 技能 + WORKFLOW.md + design-picker.html；**不含 paperpipe，不承诺执行器** |
 | `papervideo-workspace-pack.zip`（根目录） | **工作区包** 19.6MB：paperpipe/（含 registry）+ 74 技能 + 全部文档 + docs/ 基线报告；解压即验证 |
-| `pack\paper-explain-skills-pack.json` | 清单（count=72；artifacts 声明两种发行物） |
+| `pack\paper-explain-skills-pack.json` | 技能清单及两种发行物定义，`validate` 核对数量和目录名 |
 | `pack\README.md` | 只描述发行物与安装方式（技能包/工作区包分离） |
 
 ### 上游缓存与原始 zip
@@ -324,18 +250,18 @@ Node.js 20.10+ · Python（edge-tts、numpy）· Git Bash。MinerU/LaTeX 按需�
 **v2 起不再是"P0 全量强制"**：每条规则五字段（触发条件→唯一责任技能→必需产物→验收判据→失败行为），
 执行器验证 receipt（`output/<run>/receipts/`）——"brief 里提过技能名"不算调用。
 **二选一组**（未选中写 route-decision 即可）：图解主技能 flowchart vs visual-explainer（按内容形态）；
-动效库 motion-lab vs wise-motion（按运行时 HTML/CSS vs Remotion）。
+HTML/CSS 动效查 motion-lab，wise-motion 仅在用户明确点名时使用。
 
 | paperpipe 阶段 | 触发 → 技能（摘录） |
 |---|---|
 | intake | 有视频目标 → `design-intake`（默认假设路径由执行器落 receipt） |
 | brief | 任何视觉生成 → `prompt-forge` |
 | acquire | arXiv 输入 → `paper-download-arxiv-paper-source`；本地 PDF 需结构化 → `pdf-to-markdown` |
-| xray | 需要论文事实 → `paper-xray`（子智能体 researcher / fact_checker 可并行） |
+| xray | 需要论文事实 → `paper-xray`（子智能体 researcher 完成后再派 fact_checker） |
 | figures | 图解主技能组**二选一**；制作动效前 → `motion-doctrine`（必读）；视觉生成 → `design-taste-frontend`；动效库**按运行时二选一**；**具象例子 → `threejs-visual-example`（3D 建模，禁纯表格）** |
 | render | 旁白未 TTS → `humanize-writing`；route 决定 `remotion-video` / `knowledge-explainer-skill`；自定义缓动 → `cut-the-curve`；有字幕 → `captions-overlay` |
 | qa | 渲染完成 → `video-qa-frameproof`（机器层执行器内置）+ `video-technical-review` + `layout-safety-review`；**布局审计 error=0（零遮挡硬门槛）** |
-| retrospective | 交付后 → `video-retrospective`（六维 ≥8+证据+receipt 才能过 review --confirm） |
+| retrospective | 验收后 → `video-retrospective`（六维有证据，低于 8 附整改决定） |
 | publish | 发布 → `paper-video-cover`（封面缺失不进真实上传）；真实上传 → `paper-bilibili-uploader`（回执 exit=0 才 uploaded） |
 
 ---
@@ -381,34 +307,8 @@ Git 提交线（`git log --oneline`）：`c9d838f` paperpipe v1.1 → `79583e0` 
 
 ---
 
-## 13. 一页速查（新项目从这开始）
+## 13. 常用入口
 
-```bash
-cd papervideo
-# ⓪ 一键指令（推荐）：/paper-video <PDF|arXiv|目录> [design.json]  —— 全流程 A→I 自动推进
-
-python -m paperpipe init <arxiv-id> --target video   # ① 建目录
-python -m paperpipe run --auto                        # ② 跑到人审/预览门（agent 按阶段调技能）
-python -m paperpipe preview                           # ③ 渲染前预览包（index.html 逐章审看）
-python -m paperpipe revise add --category camera --chapter 5 --wanted "…"  # ④ 分类修改意见
-python -m paperpipe preview --confirm                 # ⑤ 过审（渲染门凭证）
-python -m paperpipe resume                            # ⑥ 断点续跑
-python -m paperpipe review --confirm                  # ⑦ 人审
-python -m paperpipe publish --dry-run                 # ⑧ 发布计划
-
-# 子智能体派发环（figures/xray/render 阶段）
-python -m paperpipe agents --stage figures            # 波次/可派/卡点
-python -m paperpipe handoff show <hid>                # 读任务+系统提示词
-python -m paperpipe handoff finish <hid> --output 3-figures/x.json --response-file r.json
-
-# 渲染调试（remotion-studio 内）
-cd remotion-studio
-npx remotion still Ep04Pe out/f.png --frame=3600      # 静帧先行
-npx remotion render Ep04Pe out/v.mp4 --concurrency=4
-
-# 动效检索
-node engines/wise-motion/scripts/match.mjs "两排卡片反向持续滚动"
-# CSS 动效 → .zcode/skills/motion-lab/SKILL.md 索引
-```
-
-**说"帮我讲这篇论文 / 做成讲解视频 / 重做"给 agent，即自动触发以上全流程。**
+- [新建或恢复项目](WORKFLOW.md#paperpipe) · [交接与审批](WORKFLOW.md#handoff) · [设计选择器](design-picker.html)
+- `python -X utf8 -m paperpipe --help` 查看命令，`python -X utf8 -m paperpipe status --json --run-dir output/demo` 查看停点。
+- `python -X utf8 -m pytest -q` 或 `python -X utf8 -m unittest discover -s paperpipe/tests` 运行工作流回归。

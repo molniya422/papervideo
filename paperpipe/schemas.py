@@ -107,6 +107,8 @@ def v_enriched(data) -> list:
             p.append(f"enriched_scenes[{i}] 非对象"); continue
         if not isinstance(sc.get("chapter"), int):
             p.append(f"enriched_scenes[{i}].chapter 非整数")
+        if "physics_sim" in sc and not isinstance(sc["physics_sim"], bool):
+            p.append(f"enriched_scenes[{i}].physics_sim 必须是布尔值")
         cp = sc.get("camera_path")
         if cp is not None:
             if not isinstance(cp, list):

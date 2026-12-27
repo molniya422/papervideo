@@ -2,7 +2,7 @@
 
 预览包（output/<run>/4-video/preview/）：
   index.html              图像审批工作台：逐章实渲帧 + 每资产转台预览图 + 页面内反馈表单
-  frames/chXX_fK.png      每章 3 帧真实渲染快照（hyperframes snapshot，单帧单跑）
+  frames/chXX_fK.png      每章 3 帧真实渲染快照（hyperframes snapshot 或 remotion still）
   storyboard.md           逐章表：标题/时长/转场/相机 cue 数/3D 对象/数据组件/字幕句数
   narration.md            逐章逐句文稿（含秒数）——文稿审在这里
   assetview/              资产转台迷你 hyperframes 项目（每 GLB 一个 3s 转台组合）
@@ -28,9 +28,12 @@ GLB 全被浏览器拦死，用户实际什么都看不到（审批系统从未�
 minor 意见可由编排方（导演）直接改产物，major 意见必须重派责任角色。
 """
 from __future__ import annotations
-import json, os, re, glob, shutil, subprocess
+import json, os, re, glob, shutil, subprocess, tempfile, threading
+from functools import wraps
+from pathlib import Path
 
-from .util import atomic_write_text, atomic_write_json, utcnow
+from .util import (atomic_write_text, atomic_write_json, utcnow, FileLock,
+                   safe_rel_path, sha256_file, sha256_obj)
 
 REV_SCHEMA = "paperpipe-revisions/1"
 
@@ -61,23 +64,59 @@ def _prev_dir(ctx) -> str:
 def _rev_file(ctx) -> str:
     return os.path.join(_prev_dir(ctx), "revisions.json")
 
+def _read_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
 def _load_revs(ctx) -> dict:
     p = _rev_file(ctx)
     if os.path.exists(p):
-        return json.load(open(p, encoding="utf-8"))
+        data = _read_json(p)
+        if not (isinstance(data, dict) and data.get("schema") == REV_SCHEMA
+                and isinstance(data.get("items"), list)):
+            raise ValueError("revisions.json 格式错误")
+        ids = set()
+        for item in data["items"]:
+            if not (isinstance(item, dict) and item.get("status") in ("open", "resolved")
+                    and isinstance(item.get("id"), str) and item["id"] not in ids
+                    and re.fullmatch(r"R\d+", item["id"])):
+                raise ValueError("revisions.json 意见编号或状态错误")
+            ids.add(item["id"])
+        return data
+    if os.path.exists(os.path.join(_prev_dir(ctx), "preview_meta.json")):
+        raise ValueError("revisions.json 缺失，请恢复意见账本后再审")
     return {"schema": REV_SCHEMA, "items": []}
+
+_ledger_lock = threading.Lock()
+
+def _edit_ledger(fn):
+    """HTTP 服务可能并发提交，控制台也可能同时追加。锁住完整读改写。"""
+    @wraps(fn)
+    def edit(ctx, *args, **kwargs):
+        with _ledger_lock:
+            lock = FileLock(_rev_file(ctx) + ".lock")
+            if not lock.acquire(wait=10):
+                raise ValueError("意见账本正在写入，请稍后重试")
+            try:
+                return fn(ctx, *args, **kwargs)
+            finally:
+                lock.release()
+    return edit
 
 def _save_revs(ctx, rev: dict) -> str:
     atomic_write_json(_rev_file(ctx), rev)
     return _rev_file(ctx)
 
 # ── 修改意见 CRUD ──────────────────────────────────────────────
+@_edit_ledger
 def revise_add(ctx, category: str, wanted: str, target: str = "", chapter=None,
                severity: str = "major", note: str = "", source: str = "cli") -> dict:
     if category not in CATEGORIES:
         raise ValueError(f"未知意见类别: {category}（可选: {'/'.join(CATEGORIES)}）")
+    if not wanted.strip():
+        raise ValueError("意见内容不能为空")
     rev = _load_revs(ctx)
-    n = len(rev["items"]) + 1
+    n = max((int(i["id"][1:]) for i in rev["items"]), default=0) + 1
     item = {"id": f"R{n:03d}", "category": category, "label": CATEGORIES[category][0],
             "chapter": chapter, "target": target, "wanted": wanted,
             "severity": severity if severity in ("major", "minor") else "major",
@@ -90,6 +129,7 @@ def revise_list(ctx, status: str | None = None) -> list:
     items = _load_revs(ctx)["items"]
     return [i for i in items if status is None or i["status"] == status]
 
+@_edit_ledger
 def revise_resolve(ctx, rid: str, note: str = "") -> dict:
     rev = _load_revs(ctx)
     for it in rev["items"]:
@@ -105,7 +145,7 @@ def revise_resolve(ctx, rid: str, note: str = "") -> dict:
 # ── snapshot 基础设施（单帧单跑）────────────────────────────────
 def _hf_dir(ctx) -> str:
     rcfg = ctx.cfg.get("render") or {}
-    return ctx.out((rcfg.get("cwd") or "4-video/hf").replace("\\", "/").strip("/"))
+    return os.path.normpath(ctx.out(rcfg.get("cwd") or "4-video/hf"))
 
 def _npx() -> str:
     return shutil.which("npx") or shutil.which("npx.cmd") or "npx"
@@ -114,7 +154,6 @@ def _snap_one(hf_dir: str, at: float, out_png: str, timeout: int = 240) -> None:
     """hyperframes snapshot 单帧单跑——一次 run 跨章 seek 有共享画布瞬态（3D 空帧，
     2026-11-07 批量代理实测），单帧逐跑不复现。输出确定性命名 at-<t>s.png。"""
     scratch = out_png + ".snap"
-    shutil.rmtree(scratch, ignore_errors=True)
     os.makedirs(scratch, exist_ok=True)
     cmd = [_npx(), "hyperframes", "snapshot", ".", "--at", f"{at}", "--no-end",
            "--output", scratch, "--timeout", "90000"]
@@ -124,18 +163,17 @@ def _snap_one(hf_dir: str, at: float, out_png: str, timeout: int = 240) -> None:
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(f"snapshot 超时 {timeout}s（at={at}）") from e
     pngs = sorted(glob.glob(os.path.join(scratch, "**", "*.png"), recursive=True))
-    if not pngs:
+    if r.returncode or not pngs:
         tail = ((r.stderr or "") + (r.stdout or ""))[-300:].strip()
-        raise RuntimeError(f"snapshot 无输出（at={at}）: {tail}")
+        raise RuntimeError(f"snapshot 失败或无输出（exit={r.returncode}, at={at}）: {tail}")
     os.makedirs(os.path.dirname(out_png), exist_ok=True)
     shutil.copyfile(pngs[0], out_png)
-    shutil.rmtree(scratch, ignore_errors=True)
 
 _TAG_RE = re.compile(r'<div\b[^>]*>', re.S)
 
 def _attr(tag: str, name: str) -> str | None:
-    m = re.search(rf'{name}="([^"]*)"', tag)
-    return m.group(1) if m else None
+    m = re.search(rf"""\s{re.escape(name)}\s*=\s*(["'])(.*?)\1""", tag)
+    return m.group(2) if m else None
 
 def _root_mounts(ctx) -> dict:
     """解析根组合 index.html 的章节挂载：{章号: {start, dur}}（aggregator 组装产物）。"""
@@ -143,7 +181,7 @@ def _root_mounts(ctx) -> dict:
     if not os.path.exists(p):
         return {}
     mounts = {}
-    for tag in _TAG_RE.findall(open(p, encoding="utf-8").read()):
+    for tag in _TAG_RE.findall(Path(p).read_text(encoding="utf-8")):
         cid = _attr(tag, "data-composition-id")
         if not cid or _attr(tag, "data-composition-src") is None:
             continue
@@ -156,52 +194,136 @@ def _root_mounts(ctx) -> dict:
             continue
     return mounts
 
-def _snapshot_frames(ctx, rows: list, runner=None) -> list:
-    """逐章实渲 3 帧 → preview/frames/chXX_fK.png；写回 rows[n]["frames"]（预览相对路径）。
-    delta：仅重渲早于合成源 mtime 的帧。"""
-    frames_dir = os.path.join(_prev_dir(ctx), "frames")
-    comp_dir = _sources(ctx)[2]
-    os.makedirs(frames_dir, exist_ok=True)
-    mounts = _root_mounts(ctx)
-    hf = _hf_dir(ctx)
-    problems = []
+def _remotion(ctx):
+    cfg = ctx.cfg.get("render") or {}
+    return bool(cfg.get("composition") and not cfg.get("command") and cfg.get("mode") != "hyperframes")
+
+def _mounts(ctx, shots):
+    if not _remotion(ctx):
+        return _root_mounts(ctx)
+    mounts = {}
+    end = 0
+    for shot in shots:
+        start, dur = shot.get("start", end), shot["duration"]
+        mounts[shot["chapter"]] = {"start": start, "dur": dur}
+        end = start + dur
+    return mounts
+
+def _still(ctx, at, out):
+    cfg = ctx.cfg["render"]
+    frame = round(at * float(cfg.get("fps", 30)))
+    cmd = [_npx(), "remotion", "still", cfg["composition"], out, f"--frame={frame}", "--log=error"]
+    r = subprocess.run(cmd, cwd=os.path.join(ctx.root, cfg.get("studio") or "remotion-studio"),
+                       capture_output=True, text=True, timeout=240)
+    if r.returncode:
+        raise RuntimeError(f"remotion still 失败（frame={frame}）: {(r.stderr or r.stdout or '')[-300:]}")
+
+def _source_hashes(ctx):
+    """预览、渲染和缓存复验使用同一份输入清单。"""
+    from .runner import input_hashes
+    hashes = input_hashes(ctx, "render")
+    hashes["render"] = sha256_obj(ctx.cfg.get("render") or {})
+    hashes["route"] = sha256_obj(ctx.cfg.get("route"))
+    return hashes
+
+def _chapter_keys(inputs, shots, scenes):
+    # 仅改某章的合成时，其余章节不用重拍。共享资源与根组合的变化影响所有章节。
+    shared, own = {}, {}
+    for path, h in inputs.items():
+        match = re.search(r"(?:^|/)compositions/ch(\d+)\.html$", path)
+        if match:
+            own.setdefault(int(match[1]), {})[path] = h
+        elif path not in ("4-video/narration.json", "3-figures/enriched_spec.json"):
+            shared[path] = h
+    for shot in shots:
+        own.setdefault(shot["chapter"], {}).setdefault("shots", []).append(shot)
+    for n, scene in scenes.items():
+        own.setdefault(n, {})["scene"] = scene
+    common = sha256_obj(shared)
+    return {n: sha256_obj([common, data]) for n, data in own.items()}
+
+def _png_hash(path):
+    try:
+        with open(path, "rb") as stream:
+            if stream.read(8) == b"\x89PNG\r\n\x1a\n" and stream.read(1):
+                return sha256_file(path)
+    except OSError:
+        pass
+    return None
+
+def _cache(path):
+    try:
+        data = _read_json(path)
+        if isinstance(data, dict):
+            return data
+    except (ValueError, OSError):
+        pass
+    return {}
+
+def _images(directory, prefix, times, source, render):
+    """章快照、动态条与资产三视图均按输入与实际文件内容逐帧复用。"""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    manifest = directory / (prefix + ".json")
+    prev = _cache(manifest)
+    key = sha256_obj([source, times])
+    old = prev.get("images") if prev.get("key") == key else None
+    images, problems, rendered = {}, [], 0
+    for k, at in enumerate(times, 1):
+        dst = directory / f"{prefix}{k}.png"
+        if isinstance(old, dict) and old.get(dst.name) and old[dst.name] == _png_hash(dst):
+            images[dst.name] = old[dst.name]
+        elif render:
+            try:
+                with tempfile.TemporaryDirectory(dir=directory) as tmp:
+                    path = os.path.join(tmp, dst.name)
+                    render(at, path)
+                    digest = _png_hash(path)
+                    if not digest:
+                        raise ValueError("未生成有效 PNG")
+                    os.replace(path, dst)
+                    images[dst.name] = digest
+                    rendered += 1
+            except Exception as e:
+                problems.append(f"{dst.name} 渲染失败: {e}")
+    data = {"key": key, "images": images}
+    if render and data != prev:
+        atomic_write_json(str(manifest), data)
+    return images, problems, rendered
+
+def _chapter_images(ctx, chapter, mount, duration, source_key, runner, *, enabled=True, strip=0):
+    fracs = [0.08 + k * 0.84 / max(strip - 1, 1) for k in range(strip)] if strip else SNAP_FRACS
+    times = [round(mount["start"] + duration * frac, 2) for frac in fracs]
+    def render(at, path):
+        if runner:
+            runner(chapter, at, path)
+        elif _remotion(ctx):
+            _still(ctx, at, path)
+        else:
+            _snap_one(_hf_dir(ctx), at, path)
+    prefix = f"ch{chapter:02d}_" + ("s" if strip else "f")
+    return _images(os.path.join(_prev_dir(ctx), "frames"), prefix, times,
+                   source_key, render if enabled else None)
+
+def _snapshot_frames(ctx, rows, mounts, keys, requested, runner):
+    problems, rendered = [], 0
     if rows and not mounts:
-        return ["根组合挂载缺失: render.cwd 下 index.html 无 chXX 挂载"
-                "（aggregator 未组装）→ 逐章预览帧无法定位"]
+        return ["根组合挂载缺失: render.cwd 下 index.html 无 chXX 挂载，无法定位逐章预览帧"], 0
     for row in rows:
         n = row["chapter"]
-        if not row.get("file"):
-            row["frames"] = []
+        if not row.get("file") or not mounts.get(n):
+            problems.append(f"章 {n} 合成文件或根组合挂载缺失，无法生成预览帧")
             continue
-        m = mounts.get(n)
-        if not m:
-            problems.append(f"章 {n} 未挂载于根组合（index.html 缺 ch{n:02d} 挂载）→ 无预览帧")
-            row["frames"] = []
+        dur = row.get("duration") or mounts[n]["dur"]
+        if not dur or dur <= 0:
+            problems.append(f"章 {n} 缺有效时长")
             continue
-        dur = row.get("duration") or m["dur"] or 0
-        comp_src = os.path.join(comp_dir, row["file"]) if row.get("file") else None
-        rels = []
-        for k, frac in enumerate(SNAP_FRACS):
-            at = round(m["start"] + max(dur, 0.1) * frac, 2)
-            out = os.path.join(frames_dir, f"ch{n:02d}_f{k+1}.png")
-            # delta：合成源未比已存帧新 → 跳过重渲（瞬时失败补拍/局部修订只动该章）
-            if os.path.exists(out) and (not comp_src or not os.path.exists(comp_src)
-                                        or os.path.getmtime(out) >= os.path.getmtime(comp_src)):
-                rels.append("frames/" + os.path.basename(out))
-                continue
-            try:
-                if runner is not None:
-                    runner(n, at, out)
-                else:
-                    _snap_one(hf, at, out)
-            except Exception as e:
-                problems.append(f"章 {n} 预览帧 f{k+1} 渲染失败: {e}")
-                continue
-            rels.append("frames/" + os.path.basename(out))
-        row["frames"] = rels
-        if len(rels) < len(SNAP_FRACS):
-            problems.append(f"章 {n} 预览帧不全（{len(rels)}/{len(SNAP_FRACS)}）")
-    return problems
+        images, errors, count = _chapter_images(ctx, n, mounts[n], dur, keys[n], runner, enabled=n in requested)
+        rendered += count
+        problems.extend(errors)
+        row["frame_hashes"] = images
+        row["frames"] = ["frames/" + fn for fn in images]
+    return problems, rendered
 
 # ── 资产转台预览（assetview 迷你项目）──────────────────────────
 _VIEWER_TMPL = """<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8">
@@ -282,7 +404,7 @@ _VIEWER_TMPL = """<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8">
 </template>
 </body></html>"""
 
-def _build_viewer_project(ctx, name: str) -> str:
+def _build_viewer_project(ctx, name: str, glb: str) -> str:
     """4-video/preview/assetview/<name>/：单资产转台迷你项目。
     每资产一个项目（而非多资产挂同一根组合）——initScene 共享渲染器画布在多组合
     间搬移，无头捕获时画布落在最后渲染者手里（与批量代理'共享画布瞬态'同类故障，
@@ -295,14 +417,9 @@ def _build_viewer_project(ctx, name: str) -> str:
     for f in ("gsap.min.js", "three3d.global.js"):
         src = os.path.join(hf, "assets", "vendor", f)
         dst = os.path.join(av, "assets", "vendor", f)
-        if os.path.exists(src) and (not os.path.exists(dst)
-                                    or os.path.getsize(src) != os.path.getsize(dst)):
+        if os.path.isfile(src):
             shutil.copyfile(src, dst)
-    src = os.path.join(hf, "assets", "models", name + ".glb")
-    dst = os.path.join(av, "assets", "models", name + ".glb")
-    if os.path.exists(src) and (not os.path.exists(dst)
-                                or os.path.getsize(src) != os.path.getsize(dst)):
-        shutil.copyfile(src, dst)
+    shutil.copyfile(glb, os.path.join(av, "assets", "models", name + ".glb"))
     atomic_write_text(os.path.join(av, "compositions", "v_" + name + ".html"),
                       _VIEWER_TMPL.replace("__ID__", name).replace("__NAME__", name))
     atomic_write_text(os.path.join(av, "index.html"),
@@ -321,108 +438,132 @@ def _build_viewer_project(ctx, name: str) -> str:
         'window.__timelines["main"] = gsap.timeline({ paused: true });</script>\n</body></html>')
     return av
 
-def generate_asset_previews(ctx, runner=None) -> tuple[list, list]:
-    """3d-asset-pipeline S4 资产层预览：每 GLB 三机位转台 PNG →
-    3-figures/asset_previews/<name>/a1..a3.png。幂等（已齐三图跳过）。"""
-    reg_p = ctx.out("3-figures", "asset_registry.json")
-    if not os.path.exists(reg_p):
-        return [], []
-    try:
-        reg = json.load(open(reg_p, encoding="utf-8"))
-    except Exception:
-        return [], ["asset_registry.json 损坏，无法生成资产预览"]
-    assets = [a for a in (reg.get("assets") or [])
-              if isinstance(a, dict) and str(a.get("name") or "").strip()
-              and str(a.get("glb") or "").strip()]
-    if not assets:
-        return [], []
-    for a in assets:
-        if not os.path.exists(ctx.out(a["glb"])):
-            return [], [f"资产 {a['name']} 的 GLB 缺失: {a['glb']}（预览无从渲染）"]
+def _assets(ctx):
+    reg = ctx.out("3-figures", "asset_registry.json")
+    if not os.path.exists(reg):
+        return []
+    data = _read_json(reg)
+    if not isinstance(data, dict) or not isinstance(data.get("assets"), list):
+        raise ValueError("asset_registry.json 缺少 assets 数组")
+    names = set()
+    for asset in data["assets"]:
+        name = asset.get("name") if isinstance(asset, dict) else None
+        if not isinstance(name, str) or not name.strip() or name in names:
+            raise ValueError("资产名称空缺或重复")
+        names.add(name)
+        if asset.get("glb"):
+            if not re.fullmatch(r"[\w .-]+", name) or name in (".", ".."):
+                raise ValueError(f"资产名称非法: {name}")
+            asset["glb"] = safe_rel_path(ctx.run_dir, asset["glb"])
+    return data["assets"]
+
+def _asset_views(ctx, generate, runner=None):
     done, problems = [], []
-    for a in assets:
-        name = a["name"]
-        outdir = ctx.out("3-figures", "asset_previews", name)
-        os.makedirs(outdir, exist_ok=True)
-        if all(os.path.exists(os.path.join(outdir, f"a{k+1}.png")) for k in range(3)):
-            done.append(name)
+    try:
+        assets = _assets(ctx)
+    except (ValueError, OSError, TypeError, AttributeError) as e:
+        return [], [f"asset_registry.json 无效: {e}"]
+    for asset in assets:
+        if not asset.get("glb"):
+            continue  # 程序化建模没有 GLB 转台
+        name, path = asset["name"], ctx.out(asset["glb"])
+        if not os.path.isfile(path):
+            problems.append(f"资产 {name} 的 GLB 缺失: {asset['glb']}")
             continue
-        vp = _build_viewer_project(ctx, name)
-        ok = 0
-        for k, frac in enumerate(VIEWER_AT):
-            out = os.path.join(outdir, f"a{k+1}.png")
-            try:
-                if runner is not None:
-                    runner(name, frac, out)
-                else:
-                    _snap_one(vp, frac, out)
-                ok += 1
-            except Exception as e:
-                problems.append(f"资产 {name} 预览 a{k+1} 渲染失败: {e}")
-        if ok == 3:
+        outdir = ctx.out("3-figures", "asset_previews", name)
+        vendor = Path(_hf_dir(ctx)) / "assets/vendor"
+        key = [name, asset["glb"], sha256_file(path), _VIEWER_TMPL,
+               [sha256_file(vendor/f) if (vendor/f).is_file() else None
+                for f in ("gsap.min.js", "three3d.global.js")]]
+        viewer = None
+        def render(at, out):
+            nonlocal viewer
+            if viewer is None:
+                viewer = _build_viewer_project(ctx, name, path)
+            if runner:
+                runner(name, at, out)
+            else:
+                _snap_one(viewer, at, out)
+        images, errors, _ = _images(outdir, "a", VIEWER_AT, key, render if generate else None)
+        problems.extend(errors)
+        if len(images) == len(VIEWER_AT):
             done.append(name)
+        else:
+            problems.append(f"资产 {name} 预览图缺失或已变更（运行 python -m paperpipe preview --assets-only）")
     return done, problems
 
+def generate_asset_previews(ctx, runner=None) -> tuple[list, list]:
+    return _asset_views(ctx, True, runner)
+
+def asset_preview_problems(ctx) -> list:
+    return _asset_views(ctx, False)[1]
+
 def _registry_assets_meta(ctx) -> list:
-    reg_p = ctx.out("3-figures", "asset_registry.json")
-    if not os.path.exists(reg_p):
-        return []
     try:
-        reg = json.load(open(reg_p, encoding="utf-8"))
-    except Exception:
-        return []
+        assets = _assets(ctx)
+    except (ValueError, OSError, TypeError, AttributeError):
+        return []  # 错误由 _asset_views 报告
     out = []
-    for a in (reg.get("assets") or []):
-        if not isinstance(a, dict) or not str(a.get("name") or "").strip():
-            continue
+    for a in assets:
         name = a["name"]
         previews = [f"../../3-figures/asset_previews/{name}/a{k}.png"
                     if os.path.exists(ctx.out("3-figures", "asset_previews", name, f"a{k}.png"))
                     else None for k in (1, 2, 3)]
-        out.append({"name": name, "route": a.get("route"), "license": a.get("license"),
+        out.append({"name": name,
+                    "view_hash": sha256_file(ctx.out("3-figures", "asset_previews", name, "a.json"))
+                    if a.get("glb") and os.path.isfile(ctx.out("3-figures", "asset_previews", name, "a.json")) else None,
+                    "route": a.get("route"), "license": a.get("license"),
                     "glb": a.get("glb"), "palette": a.get("palette"),
                     "quality_gate": a.get("quality_gate"), "used_in": a.get("used_in") or [],
                     "brief": a.get("brief"), "previews": previews})
     return out
 
 # ── 预览包生成 ─────────────────────────────────────────────────
-def _sources(ctx) -> tuple[list, list, dict]:
+def _sources(ctx) -> tuple[list, dict, str]:
     """返回 (shots, scenes_by_chapter, compositions 相对目录)。"""
     shots = []
     np = ctx.out("4-video", "narration.json")
     if os.path.exists(np):
-        shots = json.load(open(np, encoding="utf-8")).get("shots", [])
+        shots = _read_json(np).get("shots", [])
     scenes = {}
     ep = ctx.out("3-figures", "enriched_spec.json")
     if os.path.exists(ep):
-        for sc in json.load(open(ep, encoding="utf-8")).get("enriched_scenes", []):
+        for sc in _read_json(ep).get("enriched_scenes", []):
             scenes[sc.get("chapter")] = sc
-    rcfg = ctx.cfg.get("render") or {}
-    # 与 _hf_dir 同源默认——render.cwd 未配置时 hf 项目就在 4-video/hf
-    comp_rel = (rcfg.get("cwd") or "4-video/hf").replace("\\", "/").strip("/") + "/compositions"
-    comp_dir = ctx.out(comp_rel)
-    return shots, scenes, comp_dir
+    return shots, scenes, os.path.join(_hf_dir(ctx), "compositions")
 
-def _chapters(ctx) -> list:
-    shots, scenes, comp_dir = _sources(ctx)
-    files = sorted(f for f in os.listdir(comp_dir) if re.fullmatch(r"ch\d+\.html", f)) \
-        if os.path.isdir(comp_dir) else []
-    chs, seen = [], set()
-    for f in files:                       # 有合成文件的章为主序
-        n = int(f[2:-5])
-        seen.add(n)
-        chs.append(n)
-    for s in shots:                       # 无合成文件的章（数据章）补齐
-        n = s.get("chapter")
-        if n is not None and n not in seen:
-            chs.append(n); seen.add(n)
-    return sorted(chs)
+def _chapters(ctx, shots, comp_dir, mounts):
+    chapters = {s["chapter"] for s in shots} | set(mounts)
+    if not _remotion(ctx) and os.path.isdir(comp_dir):
+        chapters.update(int(f[2:-5]) for f in os.listdir(comp_dir) if re.fullmatch(r"ch\d+\.html", f))
+    return sorted(chapters)
+
+def _composition(ctx, comp_dir, n):
+    if _remotion(ctx):
+        return ctx.cfg["render"]["composition"]
+    file = f"ch{n:02d}.html"
+    return file if os.path.isfile(os.path.join(comp_dir, file)) else None
+
+_PAGES = ("index.html", "storyboard.md", "narration.md")
 
 def generate(ctx, chapters: list | None = None, snap_runner=None) -> dict:
+    from .schemas import v_narration
     d = _prev_dir(ctx)
-    shots, scenes, comp_dir = _sources(ctx)
-    shot_by = {s.get("chapter"): s for s in shots}
-    want = chapters if chapters else _chapters(ctx)
+    try:
+        _load_revs(ctx)
+        inputs = _source_hashes(ctx)
+        shots, scenes, comp_dir = _sources(ctx)
+        problems = v_narration({"shots": shots})
+        if problems:
+            return {"problems": ["narration.json: " + x for x in problems]}
+        mounts = _mounts(ctx, shots)
+        want = _chapters(ctx, shots, comp_dir, mounts)
+    except (OSError, ValueError, AttributeError, TypeError, KeyError) as e:
+        return {"problems": [f"预览源文件无效: {e}"]}
+    shot_by = {s["chapter"]: s for s in shots}
+    requested = set(chapters if chapters else want)
+    if requested.difference(want):
+        return {"problems": [f"章节不存在: {sorted(requested.difference(want))}"]}
     meta_rows, sb_rows, narr_lines = [], [], ["# 旁白文稿（逐章逐句，含秒数）", ""]
     for n in want:
         s, sc = shot_by.get(n), scenes.get(n, {})
@@ -431,7 +572,7 @@ def generate(ctx, chapters: list | None = None, snap_runner=None) -> dict:
         obj_names = [o.get("fn", "?") for o in (sc.get("objects") or [])]
         meta_rows.append({
             "chapter": n, "title": (s or sc).get("title", f"章 {n}"),
-            "file": f"ch{n:02d}.html" if os.path.exists(os.path.join(comp_dir, f"ch{n:02d}.html")) else None,
+            "file": _composition(ctx, comp_dir, n),
             "duration": (s or {}).get("duration") or sc.get("duration_s"),
             "transition": (s or sc).get("transition_in"), "is_3d": (s or sc).get("is_3d"),
             "camera_cues": len(cues), "objects": obj_names, "frames": [],
@@ -449,88 +590,80 @@ def generate(ctx, chapters: list | None = None, snap_runner=None) -> dict:
             narr_lines.append(f"- [{x.get('start', '?')}s +{x.get('seconds', '?')}s] {x.get('text', '')}")
         narr_lines.append("")
     # ① 逐章实渲帧 + ② 每资产转台预览图——图像证据先于一切文本产物（2026-11-07 修复）
-    problems = []
-    problems += _snapshot_frames(ctx, meta_rows, snap_runner)
+    keys = _chapter_keys(inputs, shots, scenes)
+    problems, rendered = _snapshot_frames(ctx, meta_rows, mounts, keys, requested, snap_runner)
     previews, aproblems = generate_asset_previews(ctx, snap_runner)
     problems += aproblems
     assets_meta = _registry_assets_meta(ctx)
-    atomic_write_json(os.path.join(d, "preview_meta.json"),
-                      {"generated_at": utcnow(), "chapters": meta_rows, "assets": assets_meta})
     atomic_write_text(os.path.join(d, "storyboard.md"),
                       "# 分镜表（预览审核用）\n\n| 章 | 标题 | 时长s | 转场 | 相机cue | 3D对象 | 数据组件 | 字幕句 |\n"
                       "|---|---|---|---|---|---|---|---|\n" + "\n".join(sb_rows) + "\n")
     atomic_write_text(os.path.join(d, "narration.md"), "\n".join(narr_lines) + "\n")
     if not os.path.exists(_rev_file(ctx)):
         _save_revs(ctx, {"schema": REV_SCHEMA, "items": []})
-    comp_from_preview = os.path.relpath(comp_dir, d).replace("\\", "/")   # 预览页 iframe 的相对根
-    run_rel = os.path.relpath(ctx.run_dir, os.path.dirname(ctx.run_dir)).replace("\\", "/")
-    _write_index(ctx, d, meta_rows, comp_from_preview, assets_meta, run_rel)
+    meta = {"inputs": inputs, "chapters": meta_rows, "assets": assets_meta}
+    meta["package_id"] = sha256_obj(meta)
+    _write_index(ctx, d, meta_rows, assets_meta, meta["package_id"])
+    meta["pages"] = {page: sha256_file(os.path.join(d, page)) for page in _PAGES}
+    meta_path = os.path.join(d, "preview_meta.json")
+    previous = _cache(meta_path)
+    previous.pop("generated_at", None)
+    if previous != meta:
+        atomic_write_json(meta_path, {"generated_at": utcnow(), **meta})
     try:
         ctx.rs.register_artifact("render", os.path.join(d, "index.html"), "preview-pack")
     except (ValueError, FileNotFoundError, KeyError):
         pass    # 阶段未初始化时跳过登记（预览包本身已落盘）
     return {"dir": os.path.relpath(d, ctx.run_dir).replace("\\", "/"),
             "chapters": len(meta_rows),
-            "frames_rendered": sum(len(r.get("frames") or []) for r in meta_rows),
+            "incomplete_chapters": [r["chapter"] for r in meta_rows if len(r["frames"]) != len(SNAP_FRACS)],
+            "frames_rendered": rendered,
+            "frames_available": sum(len(r["frames"]) for r in meta_rows),
             "asset_previews": previews, "problems": problems,
-            "has_compositions": os.path.isdir(comp_dir)}
+            "has_compositions": _remotion(ctx) or os.path.isdir(comp_dir)}
 
 # ── 图像证据谓词（预览门/过审凭据共用）─────────────────────────
-def frame_problems(ctx) -> list:
-    p = os.path.join(_prev_dir(ctx), "preview_meta.json")
-    if not os.path.exists(p):
-        return ["预览包未生成（preview_meta.json 缺失）"]
-    try:
-        meta = json.load(open(p, encoding="utf-8"))
-    except Exception:
-        return ["preview_meta.json 损坏（重新 preview）"]
+def frame_problems(ctx, meta=None) -> list:
+    """全片过审以当前源文件的章节全集为准，不能只验上次 --chapters 选中的几章。"""
+    if meta is None:
+        meta = _cache(os.path.join(_prev_dir(ctx), "preview_meta.json"))
+    rows = meta.get("chapters")
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
+        return ["preview_meta.json 缺失或损坏（重新 preview）"]
+    if meta.get("package_id") != sha256_obj({k: meta.get(k) for k in ("inputs", "chapters", "assets")}):
+        return ["preview_meta.json 内容与预览页面不符，请重新 preview"]
+    if meta.get("inputs") != _source_hashes(ctx):
+        return ["预览源文件已变更，请重新 preview"]
+    shots, _, comp_dir = _sources(ctx)
+    mounts = _mounts(ctx, shots)
+    if [row.get("chapter") for row in rows] != _chapters(ctx, shots, comp_dir, mounts):
+        return ["预览未覆盖全部章节（重新 preview）"]
     probs = []
-    for row in meta.get("chapters", []):
-        if not row.get("file"):
+    for row in rows:
+        n = row["chapter"]
+        if not row.get("file") or n not in mounts or row["file"] != _composition(ctx, comp_dir, n):
+            probs.append(f"章 {n} 合成文件或根组合挂载缺失")
             continue
-        fr = row.get("frames") or []
-        if len(fr) < len(SNAP_FRACS):
-            probs.append(f"章 {row.get('chapter')} 预览帧不全（{len(fr)}/{len(SNAP_FRACS)}）"
-                         "——逐章实渲帧是预览门的图像证据（重新 preview）")
-        for rel in fr:
-            if not os.path.exists(os.path.join(_prev_dir(ctx), rel.replace("/", os.sep))):
-                probs.append(f"章 {row.get('chapter')} 预览帧文件丢失: {rel}")
+        expected = [f"frames/ch{n:02d}_f{k}.png" for k in range(1, len(SNAP_FRACS)+1)]
+        hashes = row.get("frame_hashes")
+        if row.get("frames") != expected or not isinstance(hashes, dict):
+            probs.append(f"章 {n} 预览帧不全（重新 preview --chapters {n}）")
+            continue
+        for rel in expected:
+            digest = _png_hash(os.path.join(_prev_dir(ctx), rel))
+            if not digest or digest != hashes.get(os.path.basename(rel)):
+                probs.append(f"章 {n} 预览帧缺失或已变更: {rel}")
     return probs
 
-def asset_preview_problems(ctx) -> list:
-    reg_p = ctx.out("3-figures", "asset_registry.json")
-    if not os.path.exists(reg_p):
-        return []
-    try:
-        reg = json.load(open(reg_p, encoding="utf-8"))
-    except Exception:
-        return []
-    probs = []
-    for a in (reg.get("assets") or []):
-        if not isinstance(a, dict):
-            continue
-        name = str(a.get("name") or "").strip()
-        glb = str(a.get("glb") or "").strip()
-        if not name or not glb:
-            continue    # 程序化资产（无 GLB）不要求预览图——brief 即出处
-        if not os.path.exists(ctx.out(glb)):
-            probs.append(f"资产 {name} 的 GLB 缺失: {glb}")
-            continue
-        for k in (1, 2, 3):
-            if not os.path.exists(ctx.out("3-figures", "asset_previews", name, f"a{k}.png")):
-                probs.append(f"资产 {name} 预览图缺失: 3-figures/asset_previews/{name}/a{k}.png"
-                             "（python -m paperpipe preview --assets-only 生成——"
-                             "每个建模必须有用户可审的预览图）")
-                break
-    return probs
-
-def _write_index(ctx, d: str, rows: list, comp_rel: str = "../hf/compositions",
-                 assets: list | None = None, run_rel: str = "") -> None:
+def _write_index(ctx, d: str, rows: list, assets: list, package_id: str) -> None:
     data = json.dumps({"chapters": rows, "assets": assets or [],
                        "cats": {k: v[0] for k, v in CATEGORIES.items()},
-                       "runRel": run_rel}, ensure_ascii=False).replace("</", "<\\/")
+                       "runRel": os.path.abspath(ctx.run_dir).replace("\\", "/"),
+                       "packageId": package_id}, ensure_ascii=False).replace("</", "<\\/")
     html = """<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>预览审批工作台</title><style>
+*{box-sizing:border-box}
 body{margin:0;font-family:"Microsoft YaHei",sans-serif;background:#0a0a12;color:#f5ede2;display:flex;height:100vh}
 nav{width:240px;overflow-y:auto;border-right:1px solid #333;padding:8px;flex-shrink:0}
 nav h4{margin:10px 4px 4px;color:#8ab4c8;font-size:12px;letter-spacing:2px}
@@ -562,6 +695,15 @@ cursor:pointer;font-size:11px;padding:1px 7px}
 #play{display:block;border:1px solid #3a3a4a;border-radius:6px;margin-top:10px;width:100%;background:#000;padding:8px}
 #play img.big{width:100%;display:block;background:#000}
 small{color:#8ab4c8}
+#topbar{flex-wrap:wrap}
+#meta,.it{overflow-wrap:anywhere}
+@media(max-width:760px){
+  body{flex-direction:column;height:100dvh}
+  nav{width:100%;max-height:22vh;border-right:none;border-bottom:1px solid #333}
+  #topbar{gap:5px 12px}
+  .frames img{width:100%;min-width:0}
+  .frm select{max-width:100%;margin-bottom:4px}
+}
 </style></head><body>
 <nav id="nav"></nav>
 <main>
@@ -572,7 +714,7 @@ small{color:#8ab4c8}
 <div id="lb" onclick="this.style.display='none'"><img id="lbi" alt=""></div>
 <script>
 var D = %s; var SRVD = location.protocol.indexOf('http') === 0;
-var CH = D.chapters, AS = D.assets;
+var CH = D.chapters, AS = D.assets, pausePlayer = null;
 var nav = document.getElementById('nav'), stage = document.getElementById('stage');
 function el(t, cls, parent){ var e = document.createElement(t); if (cls) e.className = cls;
   if (parent) parent.appendChild(e); return e; }
@@ -626,16 +768,18 @@ function form(ctx, parent, defCat, chap) {
           chapter: chap, severity: sev.value, target: ctx }) })
         .then(function (r) { return r.json(); })
         .then(function (j) {
-          if (j.ok) { ta.value = ''; refreshStat(); ledger(); out.style.display = 'none'; }
+          if (j.ok) { ta.value = ''; refreshStat(); out.style.display = 'block';
+            out.textContent = '已登记 ' + j.item.id + '，可继续审看或打开意见账本。'; }
           else { out.style.display = 'block'; out.textContent = '提交失败: ' + (j.error || '?'); }
         })
         .catch(function (e) { out.style.display = 'block'; out.textContent = '提交失败: ' + e; });
     } else {
       out.style.display = 'block';
-      out.textContent = 'python -m paperpipe revise add ' + sel.value + ' "' +
-        ta.value.trim().replace(/"/g, "'") + '"' +
+      function ps(value) { return "'" + value.replace(/'/g, "''") + "'"; }
+      out.textContent = 'python -m paperpipe revise add --category ' + sel.value +
+        ' --wanted ' + ps(ta.value.trim()) + ' --target ' + ps(ctx) +
         (chap === null || chap === undefined ? '' : ' --chapter ' + chap) +
-        ' --severity ' + sev.value + ' --run-dir ' + D.runRel;
+        ' --severity ' + sev.value + ' --run-dir ' + ps(D.runRel);
     }
   };
   return f;
@@ -668,6 +812,7 @@ function buildPlayer(c, frames, host) {
   function play() { if (timer) return; timer = setInterval(function () { show(idx + 1); }, step);
     tgl.textContent = '⏸ 暂停'; }
   function pause() { clearInterval(timer); timer = null; tgl.textContent = '▶ 播放'; }
+  pausePlayer = pause;
   tgl.onclick = function () { timer ? pause() : play(); };
   frames.forEach(function (p, k) {
     var im = el('img', '', strip);
@@ -677,21 +822,26 @@ function buildPlayer(c, frames, host) {
   show(0); play();          // 加载完自动连播（每帧约 duration/9 秒）
 }
 function show(kind, i) {
+  if (pausePlayer) { pausePlayer(); pausePlayer = null; }
   [].forEach.call(nav.querySelectorAll('button'), function (b) { b.classList.remove('on'); });
   stage.innerHTML = '';
   if (kind === 'c') {
     var c = CH[i]; nav.children[i + 1].classList.add('on');
     var h = el('div', '', stage);
-    h.innerHTML = '<div id="meta"><b>章 ' + c.chapter + ' · ' + c.title + '</b>　' + (c.duration || '?') +
+    var meta = el('div', '', h); meta.id = 'meta';
+    el('b', '', meta).textContent = '章 ' + c.chapter + ' · ' + c.title;
+    meta.append('　' + (c.duration || '?') +
       's　转场:' + (c.transition || '—') + '　3D:' + (c.is_3d ? '是' : '否') +
       '　相机cue:' + c.camera_cues + '　对象:' +
-      ([...new Set(c.objects)].join(', ') || '—') + '</div>';
+      ([...new Set(c.objects)].join(', ') || '—'));
     if (c.frames && c.frames.length) imgRow(c.frames, h);
     else el('p', '', h).innerHTML = '<small>本章无实渲帧（合成缺失或未挂载）——预览门不会放行</small>';
     (c.sentences || []).forEach(function (s) {
-      var p = el('div', '', h); p.innerHTML = '<small>[' + s.start + 's +' + s.seconds + 's]</small> ' + s.text;
+      var p = el('div', '', h);
+      el('small', '', p).textContent = '[' + s.start + 's +' + s.seconds + 's] ';
+      p.append(s.text);
     });
-    if (c.file) {
+    if (c.file && SRVD) {
       var pb = el('button', '', h); pb.textContent = '▶ 加载本章动态条（9 帧连播 · 首次约 1 分钟）';
       pb.onclick = function () {
         pb.disabled = true; pb.textContent = '正在渲染本章动态条…（约 1 分钟，别关页）';
@@ -700,25 +850,27 @@ function show(kind, i) {
           .then(function (j) {
             pb.disabled = false; pb.style.display = 'none';
             if (j.error) { pb.textContent = j.error; pb.style.display = 'block'; return; }
-            buildPlayer(c, j.frames, h);
+            if (h.isConnected) buildPlayer(c, j.frames, h);
           })
           .catch(function (e) { pb.disabled = false; pb.style.display = 'block';
             pb.textContent = '动态条加载失败: ' + e; });
       };
-      if (c._strip) buildPlayer(c, c._strip, h);   // 同一会话内已加载过 → 直接复用
+      if (c._strip) { pb.style.display = 'none'; buildPlayer(c, c._strip, h); }
     }
     form('chapter ' + c.chapter, h, 'motion', c.chapter);
   } else if (kind === 'a') {
     var a = AS[i]; nav.children[CH.length + 2 + i].classList.add('on');
     var h2 = el('div', '', stage);
-    h2.innerHTML = '<div id="meta"><b>资产 ' + a.name + '</b>　路线:' + (a.route || '?') +
+    var am = el('div', '', h2); am.id = 'meta';
+    el('b', '', am).textContent = '资产 ' + a.name;
+    am.append('　路线:' + (a.route || '?') +
       '　授权:' + (a.license || '—') + '　质检:' + (a.quality_gate || '—') +
-      '　用于章:' + (a.used_in.join(', ') || '—') + '</div>';
+      '　用于章:' + (a.used_in.join(', ') || '—'));
     var ps = (a.previews || []).filter(Boolean);
     if (ps.length) imgRow(ps, h2);
     else el('p', '', h2).innerHTML = '<small>无预览图——preview --assets-only 生成（门不放行）</small>';
-    if (a.palette) el('p', '', h2).innerHTML = '<small>色板/材质: ' + a.palette + '</small>';
-    if (a.brief) el('p', '', h2).innerHTML = '<small>brief: ' + a.brief + '</small>';
+    if (a.palette) el('p', '', h2).textContent = '色板/材质: ' + a.palette;
+    if (a.brief) el('p', '', h2).textContent = 'brief: ' + a.brief;
     form('asset ' + a.name, h2, 'model', null);
   } else { nav.children[nav.children.length - 1].classList.add('on'); ledger(); }
 }
@@ -737,7 +889,7 @@ function ledger() {
     cb.onclick = function () {
       cb.disabled = true; cb.textContent = '核验中…';
       fetch('/api/confirm', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ by: 'user' }) })
+        body: JSON.stringify({ by: 'user', reviewed: D.packageId }) })
         .then(function (r) { return r.json(); })
         .then(function (j) {
           cb.disabled = false; cb.textContent = '✅ 审看完成 · 申请过审';
@@ -755,21 +907,26 @@ function ledger() {
     var hint = el('div', '', lf);
     hint.innerHTML = '<small>file:// 模式只读——用 python -m paperpipe preview --serve 起本地服务后可在此页直接提交/解决意见并申请过审。</small>';
   }
-  render([]);
   if (SRVD) fetch('/api/revisions').then(function (r) { return r.json(); })
-    .then(function (j) { render(j.items || []); });
+    .then(function (j) { if (j.error) throw new Error(j.error); render(j.items || []); })
+    .catch(function (e) { if (lf.isConnected) lf.textContent = '意见读取失败 ' + e; });
   function render(items) {
     var w = document.getElementById('ledger');
+    if (!w || !lf.isConnected) return;
     items.slice().reverse().forEach(function (it) {
       var d = el('div', 'it' + (it.status === 'resolved' ? ' res' : ''), w);
-      d.innerHTML = '<b>' + it.id + '</b> [' + it.label + '/' + it.severity + ']' +
+      el('b', '', d).textContent = it.id;
+      d.append(' [' + it.label + '/' + it.severity + ']' +
         (it.chapter !== null && it.chapter !== undefined ? ' ch' + it.chapter : '') + ' ' +
-        it.wanted + (it.note ? ' <small>' + it.note + '</small>' : '');
+        it.wanted);
+      if (it.note) el('small', '', d).textContent = ' ' + it.note;
       if (it.status === 'open' && SRVD) {
-        var b = el('button', '', d); b.textContent = 'resolve';
+        var b = el('button', '', d); b.textContent = '标记已解决';
         b.onclick = function () {
           fetch('/api/resolve', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: it.id }) }).then(refreshStat).then(ledger);
+            body: JSON.stringify({ id: it.id }) }).then(function (r) { return r.json(); })
+            .then(function (j) { if (!j.ok) throw new Error(j.error); refreshStat(); if (lf.isConnected) ledger(); })
+            .catch(function (e) { b.textContent = '未解决 ' + e; });
         };
       }
     });
@@ -782,45 +939,28 @@ function refreshStat() {
       'python -m paperpipe preview --serve 后可在页面内直接提交意见'; return; }
   fetch('/api/status').then(function (r) { return r.json(); }).then(function (s) {
     document.getElementById('stat').textContent =
-      '意见 open ' + s.open + '/' + s.total + (s.confirmed ? ' · 已过审' : ' · 未过审');
+      '待解决 ' + s.open + '/' + s.total + (s.confirmed ? ' · 已过审' : ' · 未过审');
+    document.getElementById('hint').textContent = s.reason || '';
   });
 }
 refreshStat(); if (CH.length) show('c', 0); else if (AS.length) show('a', 0); else ledger();
 </script></body></html>"""
     atomic_write_text(os.path.join(d, "index.html"),
-                      html.replace("%s", data).replace("%COMP%", comp_rel))
+                      html.replace("%s", data))
 
 def filmstrip(ctx, chapter: int, n: int = 9, runner=None) -> dict:
     """本章动态条：n 帧均匀采样（8%..92%）→ preview/frames/chXX_sK.png。
     供工作台"交互播放"做帧循环播放器（静态服务无法跑引擎，快照连播即播放）。"""
-    mounts = _root_mounts(ctx)
-    m = mounts.get(chapter)
-    if not m:
-        return {"error": f"章 {chapter} 未挂载于根组合"}
     shots, scenes, comp_dir = _sources(ctx)
-    dur = 0.0
-    for s in shots:
-        if s.get("chapter") == chapter:
-            dur = s.get("duration") or 0
-            break
-    dur = dur or m["dur"] or 1.0
-    frames_dir = os.path.join(_prev_dir(ctx), "frames")
-    os.makedirs(frames_dir, exist_ok=True)
-    rels = []
-    for k in range(n):
-        frac = 0.08 + k * (0.92 - 0.08) / max(n - 1, 1)
-        at = round(m["start"] + dur * frac, 2)
-        out = os.path.join(frames_dir, f"ch{chapter:02d}_s{k+1}.png")
-        if not os.path.exists(out):
-            try:
-                if runner is not None:
-                    runner(chapter, at, out)
-                else:
-                    _snap_one(_hf_dir(ctx), at, out)
-            except Exception as e:
-                return {"error": f"章 {chapter} 动态条第 {k+1} 帧渲染失败: {e}"}
-        rels.append(f"frames/ch{chapter:02d}_s{k+1}.png")
-    return {"chapter": chapter, "frames": rels, "duration": dur}
+    m = _mounts(ctx, shots).get(chapter)
+    if not m or not _composition(ctx, comp_dir, chapter):
+        return {"error": f"章 {chapter} 未挂载于根组合"}
+    dur = next((s["duration"] for s in shots if s["chapter"] == chapter), m["dur"])
+    keys = _chapter_keys(_source_hashes(ctx), shots, scenes)
+    images, problems, _ = _chapter_images(ctx, chapter, m, dur, keys[chapter], runner, strip=n)
+    if problems:
+        return {"error": f"章 {chapter} 动态条生成失败: {problems[0]}"}
+    return {"chapter": chapter, "frames": ["frames/" + fn for fn in images], "duration": dur}
 
 # ── 本地服务：页面内直接提交/解决意见 ──────────────────────────
 def serve(ctx, port: int = 8765) -> None:
@@ -828,7 +968,25 @@ def serve(ctx, port: int = 8765) -> None:
     服务根 = run 目录：/4-video/preview/index.html 为工作台，组合 iframe 与
     3-figures/asset_previews 相对路径均可达。仅绑定 127.0.0.1。"""
     import http.server, socketserver
+    from copy import copy
+    from html import escape
+    from .config import load_config
+    from .runner import run_lock, refuse_legacy
+    from .state import RunState
     root = ctx.run_dir
+    # 直接嵌入服务时可以只传内存配置。项目和运行目录的文件配置一律现读。
+    configs = [Path(base) / name for base in (ctx.root, root)
+               for name in ("paperpipe.yaml", "paperpipe.json")]
+    file_backed = any(p.is_file() for p in configs)
+
+    def current_context():
+        current = copy(ctx)
+        current.rs = RunState(root)
+        if not current.rs.data:
+            raise ValueError("运行状态缺失，请检查 pipeline-state.json")
+        if file_backed or any(p.is_file() for p in configs):
+            current.cfg = load_config(ctx.root, root, {"target": current.rs.data["target"]})
+        return current
 
     class H(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *a, **kw):
@@ -839,10 +997,10 @@ def serve(ctx, port: int = 8765) -> None:
             if code == 404:
                 body = ("<!DOCTYPE html><html lang=zh><meta charset=utf-8>"
                         "<title>404</title><body style=\"font-family:sans-serif;padding:40px\">"
-                        f"<h2>404 · {message or 'File not found'}</h2>"
-                        f"<p>访问路径: <code>{self.path}</code></p>"
+                        f"<h2>404 · {escape(message or 'File not found')}</h2>"
+                        f"<p>访问路径: <code>{escape(self.path)}</code></p>"
                         "<p>审批工作台入口: <a href=\"/4-video/preview/index.html\">"
-                        "http://127.0.0.1:8765/4-video/preview/index.html</a></p></body>")
+                        "/4-video/preview/index.html</a></p></body>")
                 b = body.encode("utf-8")
                 self.send_response(404)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -851,6 +1009,10 @@ def serve(ctx, port: int = 8765) -> None:
                 self.wfile.write(b)
                 return
             return super().send_error(code, message, explain)
+
+        def end_headers(self):
+            self.send_header("Cache-Control", "no-store")
+            super().end_headers()
 
         def _json(self, obj, code=200):
             b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -875,9 +1037,15 @@ def serve(ctx, port: int = 8765) -> None:
                 self.end_headers()
                 return
             if self.path == "/api/revisions":
-                return self._json(_load_revs(ctx))
+                try:
+                    return self._json(_load_revs(ctx))
+                except (ValueError, OSError) as e:
+                    return self._json({"error": str(e)}, 400)
             if self.path == "/api/status":
-                return self._json(status(ctx))
+                try:
+                    return self._json(status(current_context()))
+                except (ValueError, KeyError, OSError) as e:
+                    return self._json({"confirmed": False, "reason": str(e)}, 400)
             if self.path.startswith("/api/filmstrip"):
                 from urllib.parse import urlparse, parse_qs
                 q = parse_qs(urlparse(self.path).query)
@@ -889,8 +1057,10 @@ def serve(ctx, port: int = 8765) -> None:
             return super().do_GET()
 
         def do_POST(self):
-            ln = int(self.headers.get("Content-Length") or 0)
             try:
+                ln = int(self.headers.get("Content-Length") or 0)
+                if not 0 <= ln <= 1024*1024:
+                    return self._json({"ok": False, "error": "请求体大小无效"}, 400)
                 body = json.loads(self.rfile.read(ln) or b"{}")
             except Exception:
                 return self._json({"ok": False, "error": "请求体不是合法 JSON"}, 400)
@@ -907,7 +1077,14 @@ def serve(ctx, port: int = 8765) -> None:
                     return self._json({"ok": True,
                                        "item": revise_resolve(ctx, str(body.get("id") or ""))})
                 if self.path == "/api/confirm":
-                    res = confirm(ctx, by=str(body.get("by") or "user"))
+                    # 与 CLI 保持一致，先取得运行锁再加载状态，写完凭据后释放。
+                    try:
+                        with run_lock(root):
+                            current = current_context()
+                            refuse_legacy(current.rs, "preview")
+                            res = confirm(current, by=str(body.get("by") or "user"), reviewed=body.get("reviewed"))
+                    except SystemExit as e:
+                        return self._json({"ok": False, "problems": [str(e)]}, 409)
                     return self._json(res, 200 if res.get("ok") else 400)
                 return self._json({"ok": False, "error": "未知端点"}, 404)
             except Exception as e:
@@ -933,63 +1110,77 @@ def serve(ctx, port: int = 8765) -> None:
             pass
 
 # ── 过审门 ─────────────────────────────────────────────────────
-def gate(ctx) -> tuple[bool, str]:
-    """渲染人工门的真谓词（体检 C4）：confirmed 文件存在 ≠ 过审。
-    绑定意见账本计数与图像证据 —— confirm 后再 add 意见/删图 → 门自动关闭。"""
-    st = status(ctx)
-    if not st["generated"]:
-        return False, "预览包未生成（先 python -m paperpipe preview）"
-    if not st["confirmed"]:
-        return False, "预览包未过审（preview --confirm）"
-    if st["open"] > 0:
-        return False, "修改意见 open %d/%d" % (st["open"], st["total"])
-    if not os.path.exists(ctx.out("4-video", "narration.json")):
-        return False, "4-video/narration.json 缺失"
-    fp = frame_problems(ctx)
-    if fp:
-        return False, "预览帧证据缺失: " + fp[0]
-    ap = asset_preview_problems(ctx)
-    if ap:
-        return False, "资产预览图缺失: " + ap[0]
+def _evaluate(ctx, *, confirming=False):
+    """页面状态、确认和渲染复验共用判定，旧凭据只能批准同一份完整预览及意见。"""
+    d = Path(_prev_dir(ctx))
+    conf = d / "preview_confirmed.json"
+    st = {"generated": (d / "index.html").is_file(), "confirmed": False,
+          "total": 0, "open": 0, "resolved": 0}
+    problems = []
+    evidence = {}
     try:
-        conf = json.load(open(os.path.join(_prev_dir(ctx), "preview_confirmed.json"), encoding="utf-8"))
-    except Exception:
-        return False, "过审凭据损坏（重新 preview --confirm）"
-    if conf.get("revisions_total") != st["total"]:
-        return False, "confirm 后账本已变更（confirm 时 %s 条，现 %d 条）→ 重新 --confirm" % (
-            conf.get("revisions_total"), st["total"])
-    if st["total"] > 0 and conf.get("revisions_resolved") != st["resolved"]:
-        return False, "resolved 计数与过审凭据不符 → 重新 --confirm"
-    return True, "ok"
+        ledger = _load_revs(ctx)
+        items = ledger["items"]
+        pending = sum(1 for item in items if item["status"] == "open")
+        st.update(total=len(items), open=pending, resolved=len(items)-pending)
+        if not st["generated"]:
+            problems.append("预览包未生成（先 python -m paperpipe preview）")
+        if pending:
+            problems.append(f"修改意见未全 resolved（open {pending}/{len(items)}）")
+        if not confirming and not conf.is_file():
+            problems.append("预览包未过审（preview --confirm）")
+            return st, problems, evidence
+        if not os.path.isfile(_rev_file(ctx)):
+            problems.append("revisions.json 缺失，请恢复意见账本后再审")
+        if not os.path.isfile(ctx.out("4-video", "narration.json")):
+            problems.append("4-video/narration.json 缺失")
+        meta = _cache(d / "preview_meta.json")
+        problems += ["资产预览图: " + msg for msg in asset_preview_problems(ctx)]
+        problems += frame_problems(ctx, meta)
+        if meta.get("assets") != _registry_assets_meta(ctx):
+            problems.append("资产预览图或清单已变更，请重新 preview")
+        for page in _PAGES:
+            if not (d/page).is_file() or (meta.get("pages") or {}).get(page) != sha256_file(d/page):
+                problems.append(f"{page} 缺失或已变更，请重新 preview")
+        evidence = {"package": sha256_obj(meta), "package_id": meta.get("package_id"),
+                    "revisions": sha256_obj(ledger)}
+        if not confirming:
+            from . import receipts
+            saved = _cache(conf)
+            if (not saved.get("confirmed_at") or not saved.get("by") or saved.get("hashes") != evidence
+                    or saved.get("revisions_total") != st["total"]
+                    or saved.get("revisions_resolved") != st["resolved"]):
+                problems.append("预览包、意见账本或过审凭据已变更，需重新 --confirm")
+            elif not any(r.get("status") == "passed" and r.get("approval_hash") == sha256_obj(saved)
+                         for r in receipts.list_tool_receipts(ctx, "render", "preview-confirm")):
+                problems.append("缺少对应的 preview-confirm 工具凭据，需重新 --confirm")
+            st["confirmed"] = not problems
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        problems.append(f"预览证据或意见账本无效: {e}")
+    return st, problems, evidence
+
+def gate(ctx) -> tuple[bool, str]:
+    st, problems, _ = _evaluate(ctx)
+    return st["confirmed"], problems[0] if problems else "ok"
 
 def status(ctx) -> dict:
-    d = _prev_dir(ctx)
-    conf = os.path.exists(os.path.join(d, "preview_confirmed.json"))
-    items = _load_revs(ctx)["items"]
-    return {"generated": os.path.exists(os.path.join(d, "index.html")),
-            "confirmed": conf, "total": len(items),
-            "open": sum(1 for i in items if i["status"] == "open"),
-            "resolved": sum(1 for i in items if i["status"] == "resolved")}
+    st, problems, _ = _evaluate(ctx)
+    return {**st, "reason": problems[0] if problems else None}
 
-def confirm(ctx, by: str = "user") -> dict:
-    st = status(ctx)
-    problems = []
-    if not st["generated"]:
-        problems.append("预览包未生成（先 python -m paperpipe preview）")
-    if st["open"] > 0:
-        problems.append(f"修改意见未全 resolved（open {st['open']}/{st['total']}）")
-    if not os.path.exists(ctx.out("4-video", "narration.json")):
-        problems.append("4-video/narration.json 缺失")
-    problems += frame_problems(ctx)
-    problems += asset_preview_problems(ctx)
+@_edit_ledger
+def confirm(ctx, by: str = "user", reviewed: str | None = None) -> dict:
+    st, problems, evidence = _evaluate(ctx, confirming=True)
+    if reviewed is not None and reviewed != evidence.get("package_id"):
+        problems.append("预览内容已经更新，请刷新页面后重新审看")
     if problems:
         return {"ok": False, "problems": problems}
     from . import receipts
-    info = {"confirmed_at": utcnow(), "by": by,
+    info = {"confirmed_at": utcnow(), "by": by.strip() or "user", "hashes": evidence,
             "revisions_total": st["total"], "revisions_resolved": st["resolved"]}
     atomic_write_json(os.path.join(_prev_dir(ctx), "preview_confirmed.json"), info)
     receipts.write_tool_receipt(ctx, "render", "preview-confirm", [by, "preview_review"],
                                 0, output_paths=["4-video/preview/preview_confirmed.json"],
+                                extra={"approval_hash": sha256_obj(info)},
                                 note=f"导演过审：意见 {st['resolved']}/{st['total']} resolved；"
                                      "图像证据（逐章帧+资产预览图）核验通过")
     return {"ok": True, **info}

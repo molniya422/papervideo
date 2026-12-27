@@ -43,7 +43,7 @@ def main():
         ctx = make_ctx(tmp)
         rel = handoff.create(ctx, "t-xray-fc1", "fact_checker", "xray",
                              "核对 deep-read 数字与公式", ["2-xray/deep-read.md"],
-                             {"output": "handoffs/t-xray-fc1/response.json"})
+                             {"output": "2-xray/fact-check-report.json"})
         check("request.json 存在", os.path.exists(ctx.out(rel, "request.json")))
         im = json.load(open(ctx.out(rel, "input-manifest.json"), encoding="utf-8"))
         check("input-manifest 有哈希", "2-xray/deep-read.md" in im and len(im["2-xray/deep-read.md"]) == 64, str(im))

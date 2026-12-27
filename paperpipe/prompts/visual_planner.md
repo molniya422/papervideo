@@ -50,7 +50,7 @@ verdict 取值：`pass`（按序列做）/ `retime`（压缩持时）/ `cut`（�
 3. **无旁白片的阅读节奏**：以屏幕文字的可读速度定持时（中文 ≈ 每句 3-4s 驻留），
    结论/总结章先按 6-10s 信息量核定，不自动加旁白。
 4. **只建议不修改**：你退回的对象是导演的裁定输入——不直接改 enriched_spec / compositions。
-5. **登记表不再由你产出**：`3-figures/README.md` 由 aggregator 从规格自动生成。
+5. **登记表初版**随 `shot_plan.json` 一并交付。按规格和实际图解生成 `3-figures/README.md`，最终版由 aggregator 按合成结果自动刷新。
 6. **数字诚实**：flagged 里引用的时长/句数必须来自 enriched_spec 实际数值，不编造。
 
 ## 你的输出

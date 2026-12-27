@@ -67,8 +67,7 @@ python -m paperpipe revise resolve R003 --note "改了相机 cue，重生成 ch0
 | `dataviz` 数据 | 章帧（数据章） | dataviz_spec / 数据组件 | data_viz_builder |
 | `caption` 字幕 | 章帧字幕区 | captions.html | aggregator |
 
-**严重级**：`major` = 必须重派责任角色（handoff 信封重做该产物）；`minor` = 导演（主编排）
-直接改产物 + resolve 留痕。**resolved 的唯一凭证是 `revise resolve`，不是"我说改好了"。**
+**严重级**决定返工范围。`major` 要重新核对相关章节和依赖，`minor` 可以局部调整。两类意见涉及生产文件时均退回责任角色，重新核实交接和凭据。导演负责裁定与验收。`revise resolve` 记录解决结果。
 
 ## 三、过审（渲染人工门）
 
@@ -76,9 +75,7 @@ python -m paperpipe revise resolve R003 --note "改了相机 cue，重生成 ch0
 python -m paperpipe preview --confirm --by 用户   # 全部 resolved + 图像证据齐才写凭据
 ```
 
-- **门谓词四查**：意见全 resolved → narration.json 存在 → **逐章实渲帧齐**
-  （`preview_meta.json` 里每章 3 帧、文件在盘）→ **资产预览图齐**（registry 每 GLB
-  三机位图在盘）。confirm 后删图/加意见 → `preview.gate` 自动关闭（RenderAdapter 拒渲）。
+- 用户审看通过后才确认。审批同时核对全片章节、逐章帧、资产三机位、意见账本、源码、预览页和工具回执。内容变化或浏览器页面过期时须刷新并重新审看。服务与命令行共用项目锁，返回 409 时等待当前写入完成。
 - RenderAdapter（**两条路线同门**：hyperframes 与 remotion）在真渲染前强制检查此凭据，未过审 → `waiting_for_human`；
 - 修复→重生成指定章（`preview --chapters …`）→ 让用户复查该章新帧 → resolve → confirm。
 

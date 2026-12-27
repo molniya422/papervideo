@@ -2,7 +2,7 @@
 name: paper-video
 description: |
   一条指令跑完「论文 → 讲解视频」全流程：参数解析 → 设计合同 → prompt-forge brief →
-  paperpipe 9 阶段 DAG（acquire/xray/figures/render/qa/retrospective/publish）→
+  paperpipe 9 阶段 DAG（intake/brief/acquire/xray/figures/render/qa/retrospective/publish）→
   14 角色子智能体链（13 角入 handoff 派发环，render_worker 由执行器本体承担）→ 三张风格帧小样门 → 渲染前人工预览（分类修改意见）→
   出成片 → 三验收分离 QA → 复盘 → 交付。
   路由表/阶段合同/技能注册表/子智能体角色的唯一事实源在 paperpipe/registry/*.yaml，
@@ -17,6 +17,7 @@ version: 2.0.0
 
 这是**可执行指令**，不是说明文档：按 PHASE A→I 顺序推进，每个 PHASE 有
 「命令 → 通过判据 → 失败动作」。全程在工作区根（本仓库检出目录）执行。
+后续命令统一指定 `--run-dir output/<run-id>`，避免切到其他项目。为简洁，下文部分示例省略该参数。
 目标不明确、只是"讲讲这篇论文"的对话 → 改走 `paper-explain` 路由器；本指令默认 target=video。
 
 **导演权（2026-11-03 起）**：主编排 agent（你）是全片最终画面负责人——
@@ -39,32 +40,43 @@ version: 2.0.0
 python -m paperpipe init <论文源> --run-id <id> --target <target>
 ```
 
+`md` 初始化后直接到 PHASE D，核查通过即交付深读稿。`figures` 在 PHASE E 通过后交付。`video` 完成 PHASE I 的复盘和人审，无需发布。
+
 ## 1. PHASE B 设计合同（有 design.json 就不访谈）
 
 1. **给了 design.json** → 把它落成 `0-brief/design-intake.md`（含"风格内核"一句话小节 +
-   逐维度选择表），并把 `design:` 块合并进 `output/<run-id>/paperpipe.yaml`。
+   逐维度选择表），把 `design`、`route` 和对应的 `render` 配置一并合并进 `output/<run-id>/paperpipe.yaml`。
 2. **没给且用户在线** → 按 `design-intake` 技能两轮 AskUserQuestion（风格/主色/动效/声音/时长/画幅/受众）。
 3. **没给且用户不在线** → 按默认值落盘，每一项标注"默认假设"。
 4. 用户引用过 `design-picker.html` 编号（cap_ids）→ 原样保留编号写入。
 
-判据：`0-brief/design-intake.md` 存在且含"风格内核"。`python -m paperpipe run --stage intake` 过门。
+手动完成设计访谈或导入选择器结果后，检查选择表与风格内核，再登记凭据。若由执行器实际生成默认假设，可沿用自动生成的凭据。
+
+```bash
+python -m paperpipe receipt intake design-intake --output 0-brief/design-intake.md
+python -m paperpipe run --stage intake
+```
 
 ## 2. PHASE C 合同锻造（无 brief 不写代码）
 
 按 `prompt-forge` 技能产出 `0-brief/brief.md`：三套方案 + XML brief + 禁止清单（可判项，
-禁"不要 low"）+ 8 分制验收 + motion-doctrine 读后摘要（Vector Law 等落点）。
-`python -m paperpipe run --stage brief`。三方案取舍默认可自选，但须在文内标注。
+禁"不要 low"）+ 可判定的验收问题清单（不预填分数） + motion-doctrine 读后摘要（Vector Law 等落点）。
+三方案取舍须在文内标注。执行器只生成骨架。读过视频生产指南后将至少五条具体落点写入 brief，按实际执行情况登记技能或记录允许的跳过理由。定稿后再过门。
+
+```bash
+python -m paperpipe receipt brief prompt-forge --output 0-brief/brief.md
+python -m paperpipe run --stage brief
+```
 
 ## 3. PHASE D 获取 + 深读（子智能体派发环第一次启动）
 
 ```bash
-python -m paperpipe run --stage acquire     # arXiv 拉源码 / PDF 结构化
+python -m paperpipe run --stage acquire     # arXiv 实际解包或同步本地源，PDF 结构化另按技能执行
 python -m paperpipe run --stage xray        # 创建 researcher + fact_checker 信封（幂等）
-python -m paperpipe agents --stage xray     # 看波次：两者并行
+python -m paperpipe agents --stage xray     # researcher 通过后才可派 fact_checker
 ```
 
-按下文 §5 派发环执行两个角色 → 各自 `handoff finish` → 重跑 `run --stage xray` 过机器门。
-fact_checker 发现的数字错误必须回写 deep-read.md 后才算 passed。
+按 §5 派发，fact_checker 回传核查清单，产物路径用 `handoffs/<hid>/response.json`。数字错误退回 researcher 修订后须重新核查。两者均通过并核实实际技能调用后，执行 `python -m paperpipe receipt xray paper-xray --output 2-xray/deep-read.md`，再重跑 `run --stage xray`。
 
 ## 4. PHASE E 图解规格（6 步子智能体链 + 三张风格帧小样门）
 
@@ -77,12 +89,12 @@ python -m paperpipe agents --stage figures  # 波次：wave1 三人并行 → wa
 |---|---|---|
 | wave1（并行） | example_writer / data_viz_builder / style_director | examples_spec.json / dataviz_spec.json / style_refs.json |
 | wave2（串行） | spec_enricher | enriched_spec.json（相机 cue/布点/检测框/字幕节拍/特效落章） |
-| wave3（并行） | model_builder / visual_planner | 场景代码 + model_manifest.json / **shot_plan.json（镜头规划+pacing 裁定）** |
+| wave3（并行） | model_builder / visual_planner | 场景代码 + model_manifest.json / **shot_plan.json（镜头规划+pacing 裁定）** 与登记表初版 |
 
 **三张风格帧小样门（批量生成前，导演过审）**：wave3 开跑前，先让 model_builder 用真实渲染器产
 `3-figures/style_frames/{entity,mechanism,data}.png` 三帧（实体演示/机制推导/数据比较），
 验证造型方向、主背景分离、接触阴影、标签可读性、数值→几何映射——**你过审才许批量铺章**，
-不通过就换方向重做（最多两轮，仍不行报告用户具体阻碍）。
+通过后用 `python -m paperpipe receipt figures preview-review --output 3-figures/style_frames/entity.png,3-figures/style_frames/mechanism.png,3-figures/style_frames/data.png` 登记三帧。未通过先让原作者修改。
 
 **导演裁定**：visual_planner 的 `shot_plan.json` 会标出拖沓/信息量不足的段（flagged/cut/return）——
 逐条裁定：采纳 → 退回 spec_enricher 改时长或 example_writer 补例子；否决 → 写明理由登记：
@@ -112,16 +124,27 @@ python -m paperpipe run --stage <s>            # ⑥ 全部 passed → 重跑过
 [任务] request.json.task
 [工作目录] <run 目录绝对路径>（输入/输出都相对它）
 [输入] input-manifest.json 列出的文件（先读后写）
-[输出] 严格写到 output_requirement.output 指定路径，不碰别人的文件
+[输出] 交齐 request.json.output_paths 的所有文件，遵守 output_globs 与 render_sources 约定，不碰其他角色的文件
 [回执] 完成后列出产出路径 + 一段 JSON 结论（由编排方写 resp.json 转交 handoff finish）
 ```
+
+`--output` 使用逗号分隔的运行目录相对路径，覆盖全部必需文件。`stale` 表示证据过期，按依赖顺序重新 `show` 绑定输入后派发，核实后再 `finish`。技能执行后另用 `receipt` 登记。
 
 纪律：整合/状态写入/发布必须串行；禁两个 agent 同写一个文件；子智能体只回传结构化结论，
 **不得把自然语言"我做完了"当通过**——以 `handoff finish` 的哈希核验为准。
 
 ## 6. PHASE F 预览审核（人工门——成片渲染前必过，以图为核心）
 
-aggregator 组装完 compositions 后、渲成片前，用户必须按**图**预览并提分类修改意见。
+先配置 `render` 并执行 `python -m paperpipe run --stage render` 建立信封。按 §5 先派 aggregator 组装，再由 narration_editor 独占写入旁白。字幕与旁白共用 `enriched_spec.narration_cues`，核对文本与逐句时长。登记表由 aggregator 从规格自动刷新。若登记表有改动，重新核实受影响的技能凭据。
+
+HyperFrames 默认交回 `4-video/hf/index.html,4-video/hf/compositions/captions.html,3-figures/README.md`，章节页按 `output_globs` 纳入清单。自定义路径以 `render.cwd` 为准。Remotion 交回登记表，额外核验 `render.sources` 对应的源码。完成技能后按实际文件登记，下面以默认 HyperFrames 为例。
+
+```bash
+python -m paperpipe receipt render captions-overlay --output 4-video/hf/compositions/captions.html
+python -m paperpipe receipt render humanize-writing --output 4-video/narration.json
+```
+
+渲成片前，用户必须按**图**预览并提分类修改意见。
 预览包必须有图像证据（执行器门校验）：每章 3 帧实渲快照 + 每个建模 3 机位转台预览图——
 无图不许 confirm（旧版 iframe-only 预览在 file:// 下什么都看不到，审批系统曾因此失效）：
 
@@ -135,7 +158,7 @@ python -m paperpipe preview --serve 8765     # 起审批服务 → 用户在页�
 python -m paperpipe revise add --category camera --chapter 5 --severity minor \
     --wanted "环绕停 2s 再转"
 python -m paperpipe revise list --status open
-# 修复：minor → 你直接改产物；major → 重派责任角色（回 §5 派发环）；
+# 修复：无论轻重均交回原责任角色，按 §5 重新核验产物与凭据。
 #      改完用 preview --chapters 5 重新生成该章让用户复查新帧
 python -m paperpipe revise resolve R003 --note "改了相机 cue"
 python -m paperpipe preview --confirm --by 用户   # 意见全 resolved + 图像证据齐 → 过审凭据
@@ -144,22 +167,15 @@ python -m paperpipe preview --confirm --by 用户   # 意见全 resolved + 图�
 - **RenderAdapter 强制此门（两条路线同门）**：hyperframes 与 remotion 路线未过审
   （或仍有 open 意见）→ `waiting_for_human` 不渲染；
 - 批量铺开前已过风格帧小样门，此处主要拦截：节奏拖沓、运镜无目的、标签遮挡、文稿别扭；
-- 用户不在场时可先 `--confirm --by 导演+用户缺席默认` 继续跑，但交付前必须补真人预览。
+- 用户未审看时停在预览门。局部补拍仍需全片图像齐全，任何影响审批证据的修改均须让用户重新审看并确认。
 
 ## 7. PHASE G 渲染（执行器端到端：渲染 → 母带 → remux → final.mp4）
 
-```bash
-python -m paperpipe run --stage render        # aggregator 信封 → 组装 compositions + narration.json + captions
-```
-
-aggregator passed 后（route=hyperframes），先过六门再渲染（**不要手动渲成片**——
-RenderAdapter 才是渲染责任人，预览门/母带/remux 都在它里面，手动渲染会绕过门禁）：
+用户确认后，HyperFrames 路线在合成目录执行检查。以下命令用子 shell 返回仓库根目录。将包含 layout 段的报告保存到 `5-video-final/layout_audit.json`，检查通过才让执行器渲染。Remotion 按对应路线提供布局审计。
 
 ```bash
-cd output/<run-id>/4-video/hf
-npx hyperframes check --json                  # 六门（脚本错/字体/WebGL/截图/时序/布局）——全绿才许渲染
-python -m paperpipe run --stage render        # RenderAdapter：预览门 → 渲染 → audio_master.wav
-                                              #   → remux 出 5-video-final/final.mp4（faststart）
+(cd output/<run-id>/4-video/hf && npx hyperframes check --json)
+python -m paperpipe run --stage render --run-dir output/<run-id>
 ```
 
 - 音频后处理由执行器自动完成：`loudnorm` 母带（`4-video/audio_master.wav`，QA 响度以它为基准）
@@ -176,8 +192,8 @@ WebGLRenderer（上下文 ≤16 的教训）；字幕由逐句音频驱动，禁
 ## 8. PHASE H 质检（三验收分离；零遮挡是硬门）
 
 ```bash
-npx hyperframes check --json                  # 把含 layout 段的报告落 5-video-final/layout_audit.json
 python -m paperpipe run --stage qa
+python -m paperpipe agents --stage qa          # 机器检查通过后，按 §5 并行派发两位复核员
 ```
 
 - **技术验收**（执行器真实执行）：流/规格/faststart/响度 + 布局审计（`content_overlap`/
@@ -200,13 +216,15 @@ python -m paperpipe receipt qa content-mapping-review --output 5-video-final/con
 
 ```bash
 python -m paperpipe run --stage retrospective   # 六维评分+证据 → 6-review/retrospective.md + lessons.md
-python -m paperpipe review --confirm            # 人审门：用户看过成片并验收后才执行
-python -m paperpipe publish --dry-run           # 默认只出计划；--confirm 仅在用户明确要求上传时
+# 按 video-retrospective 真实复盘，完成两份文件并写回至少一条具体规则
+python -m paperpipe receipt retrospective video-retrospective --output 6-review/retrospective.md,6-review/lessons.md
+python -m paperpipe review --confirm            # 用户看过成片并验收后才执行
+python -m paperpipe resume                      # 检查 retrospective 已 passed
 ```
 
 - 复盘 ≥1 条硬规则写回对应技能（没复盘不算交付）；
 - 交付 = `5-video-final/final.mp4`（执行器 remux 产物，含 faststart；复制到用户指定位置）；
-- `publish --confirm` 是第二道人工门，没有用户明确指令绝不执行。
+- 仅当用户明确要求发布，执行 `python -m paperpipe run --target publish`，按 `paper-video-cover` 完成封面并登记实际文件，派 release_reviewer。先 `publish --dry-run` 核对计划。获上传授权后才执行 `publish --confirm <run-id>`，核对 `uploaded` 及真实回执后按调用情况登记上传技能，再 `resume`。不自动重投。
 
 ## 10. 中断与断点续跑（任何一步挂了都这么办）
 
@@ -221,7 +239,7 @@ python -m paperpipe retry <stage>   # 显式重试单个失败阶段
 
 ## 11. 全程铁律（违者该 PHASE 判失败）
 
-1. 顺序执行 A→I，不跳阶段；每阶段完成向用户报一行：`[PHASE n/9 ✅] 阶段 → 关键产物（下一动作）`。
+1. 按目标执行适用的阶段，视频依序执行 A→I；每阶段完成向用户报一行：`[PHASE n/9 ✅] 阶段 → 关键产物（下一动作）`。
 2. 无 brief 不写一行动画代码；无 design-intake.md 不建视觉；**渲染前预览门必过**（preview --confirm）。
 3. 具象例子必须 3D（three.js lib3d / Blender），纯表格 = 0；数据组件用 bars3d/gauge3d/heatColumns。
 4. 布局审计 error=0；关键标签走 labels2d 屏幕标注层（可被 DOM 审计看见），零遮挡指**观众看到的画面**。

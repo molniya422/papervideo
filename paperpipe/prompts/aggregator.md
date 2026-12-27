@@ -44,7 +44,7 @@
 
 1. **串行**：你不与任何其他 agent 并行——你拿到全前面 handoff 的产出后才启动。
 2. **不发明**：场景代码从 model_manifest.json 原样嵌入——你不改 module_js 的内容。
-3. **字幕文本来自 examples_spec.json**：你不改写 narration_text——那是 example_writer 的职责。
+3. **字幕与旁白共用 enriched_spec 的 narration_cues 拍点**。文稿由原作者修订，最终逐句核对旁白与字幕，差异须退回修复。
 4. **时间轴一致**：index.html 的 data-start/data-duration 必须与 narration.json 的 start/seconds 一致。
 5. **SFX 单发**：SFX 已混入 bgm.wav（软母带全混音）——index.html 不再放独立的 sfx <audio> 元素。
 

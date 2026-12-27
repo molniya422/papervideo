@@ -28,10 +28,10 @@ routes:
   - id: custom-video
     intent: 做定制讲解视频（正式交付）
     input: 论文或 arXiv
-    target: publish
-    terminal: publish
+    target: video
+    terminal: qa
     skills: [design-intake, prompt-forge, paper-xray, remotion-video, video-qa-frameproof, video-retrospective]
-    route_hints: 本工作区主路径（EP 系列）；retrospective+publish 需要人在环
+    route_hints: 本工作区主路径（EP 系列）；含复盘，用户明确要求发布才切换 publish
   - id: seminar-slides
     intent: 做组会分享
     input: 论文
@@ -70,15 +70,15 @@ routes:
   - id: rework-previous
     intent: 上一版返工
     input: 既有 run
-    target: publish
-    terminal: publish
+    target: video
+    terminal: qa
     skills: [video-retrospective]
     route_hints: 读取旧状态 → 复盘 → 改 brief → 指纹缓存自动只重跑受影响阶段
   - id: one-shot-video
     intent: 一键出片 / 跑全流程 / 重做（/paper-video 指令入口）
     input: PDF、arXiv、目录或旧 run
-    target: publish
-    terminal: publish
+    target: video
+    terminal: qa
     skills: [paper-video, design-intake, prompt-forge, paper-xray, preview-review, video-qa-frameproof, video-retrospective]
     route_hints: 直通车道——按 paper-video 技能 PHASE A→I 推进（hyperframes 路线 + 14 角子智能体链 + 小样门/预览门）；
       目标不明确时回退 custom-video 或 explain-only；返工开 -vN 新 run 绝不改旧 run

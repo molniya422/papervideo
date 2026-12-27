@@ -1,6 +1,6 @@
 # PaperVideo 工作流总纲
 
-> 从一篇论文（或一个产品/主题）到一条能发出去的讲解片。本文是**唯一权威流程说明**：
+> 从一篇论文（或一个产品/主题）到一条能发出去的讲解片。阶段合同以 `paperpipe/registry/*.yaml` 为准，本文说明：
 > 每个阶段做什么、用什么技能、产出什么文件、什么条件才算过关、出问题去哪查。
 >
 > 技能总数：**74**，注册在 `.zcode/skills/`。总编排技能：`paper-explain`。
@@ -11,42 +11,32 @@
 
 ## 0. 三条原则
 
-1. **先定方向，再渲帧。** 一句"做个视频"直接开写代码，最后一定返工。所有生成前必须先有
+1. **先定方向，再渲帧。** 一句"做个视频"直接开写代码，最后一定返工。视觉内容生成前必须先有
    `design-intake.md` + `brief.md`。
 2. **事实与表达分离。** 论文事实来自原文（`paper-xray` + 源码），表达来自写作者（去 AI 味），
    画面只负责把已确认的事实讲清楚。
-3. **验收后可复用才算完成。** 每支片子交付后必须写复盘，把至少一条规则写回技能；
+3. **验收后可复用才算完成。** 每支片子验收后、交付前必须写复盘，把至少一条规则写回技能；
    否则下一次还会踩同一个坑。
 
 ---
 
 ## 1. 阶段总览
 
-```
-        ┌─────────── 任何画面生成之前 ───────────┐
- 需求 ─▶ 0 设计访谈 ─▶ 0.5 提示词锻造 ─▶ 1 获取 ─▶ 2 深度解读
-        design-intake   prompt-forge      arXiv     paper-xray
-                                                          │
-                   6 复盘 ◀─ 5 发布 ◀─ 4 成片 ◀─ 3 图解 ◀─┘
-              video-retrospective       四条路线   图解技能
-```
+`md` 只走 acquire、xray。`figures` 从 intake 执行到 figures。`video` 在 qa 达到成片检查点，仍要完成 retrospective 与人审才能交付。`publish` 才增加发布环节。目录编号用于归档，执行顺序以 `contracts.yaml` 的目标阶段列表为准。
 
-| 阶段 | 技能 | 主要产物 | 硬门槛 |
-|---|---|---|---|
-| 0 设计访谈 | `design-intake` | `0-brief/design-intake.md` | 风格、主色、动效、时长、画幅、受众六项已有明确值 |
-| 0.5 提示词锻造 | `prompt-forge` | `0-brief/brief.md` | 三套方案 + XML brief + 禁止清单 + 8 分验收表 |
-| 1 获取 | `paper-download-arxiv-paper-source` / `pdf-to-markdown` | `paper_src/` 或 Markdown | 公式为 LaTeX、图表路径有效 |
-| 2 深度解读 | `paper-xray` | `2-xray/deep-read.md` | 每个机制有"会怎么坏"；推断有证据等级 |
-| 3 图解 | `visual-explainer` / `flowchart` / `dynamic-archify` / `anatomy` | `3-figures/*.html` | 浏览器无脚本错误；一图对应一个机制 |
+| 阶段 | 主要产物 | 通过条件 |
+|---|---|---|
+| intake | `0-brief/design-intake.md` | 选择表和风格内核，缺省项注明假设 |
+| brief | `0-brief/brief.md` | 三方案、XML、禁止项、分镜与验收问题，定稿后登记 `prompt-forge` |
+| acquire | `paper_src/` | 本地源同步，或 arXiv 脚本实际解包 TeX、明确返回 PDF_ONLY |
+| xray | `2-xray/deep-read.md` | 机制、失败模式、证据分级，researcher 完稿后由 fact_checker 核查 |
+| figures | `3-figures/` 下规格、图解、镜头表和登记表 | 三张真实风格帧先审，具象对象 3D 化，资产预览与角色溯源通过 |
+| render | `4-video/` 源文件、预览、母带和 `5-video-final/final.mp4` | 字幕与旁白同源，预览通过，命令、音轨及封装可验证 |
+| qa | `5-video-final/` 下技术、内容和观看报告 | 见 §10.7，布局错误为零 |
+| retrospective | `6-review/retrospective.md`、`lessons.md` | 六维评分带证据，低分有整改，规则写回，用户验收后确认 |
+| publish | `5-video-final/` 下封面、清单、计划和实际上传回执 | 用户要求发布、复核和预演完成后显式确认 |
 
-**动效库匹配（强制前置，先查库再动手）**：每个镜头/章节动效实现前，先检索动效库并登记结果——
-网页动效查 `motion-lab`（160 种，索引即源码）；Remotion 组件动效用 `wise-motion`（101 种，match/show/export）。
-命中 → 导出改造；未命中 → 手写并在 3-figures 登记表标注缺口。风格跨集延续上一版内核（变更需记录）。
-| 4 成片 | `remotion-video` / `knowledge-explainer-skill` / `paper-to-beamer` | `4-video/*.mp4` | 有旁白、字幕逐句对齐、三区不重叠、抽帧通过 |
-| 5 发布 | `paper-video-cover` / `paper-bilibili-uploader` | 封面 + 投稿 | `--dry-run` 元数据通过 |
-| 6 复盘 | `video-retrospective` | `6-review/retrospective.md`、`lessons.md` | 六维全部有分且有证据；低分合法但 <8 项必须附整改决定；≥1 条规则写回具体技能 |
-
----
+按内容选图解技能，HTML/CSS 动效先查 `motion-lab`。只有用户点名时才使用 `wise-motion`，其他 Remotion 任务按合同记录未选原因。相机和粒子按解释需要使用，不设数量配额。
 
 ## 2. 阶段 0 · 设计访谈（问用户）
 
@@ -92,7 +82,7 @@
 2. **XML brief**：role / subject / audience / duration / style / forbidden / storyboard / tech /
    pitfalls / acceptance；
 3. **禁止清单**：必须具体到能一眼判断（"不要匀速"能判断，"不要 low"不能）；
-4. **8 分制验收表**：前 2 秒 / 可读性 / 解释力 / 运动质量 / 音画同步 / 技术卫生。
+4. **验收问题清单**覆盖开场、可读性、解释力、运动、音画同步和技术质量。交付时用实测结果或时间码回答，立项时不打分。
 
 旁白文案在进 TTS 前先过 `humanize-writing`：一句一个意思、长短句交错、动词优先、
 删掉"首先/其次/值得注意的是"。
@@ -103,20 +93,9 @@
 
 ## 4. 阶段 1 · 获取论文
 
-```bash
-# arXiv 源码（优先，公式最干净）
-uv run --no-project python .zcode/skills/paper-download-arxiv-paper-source/scripts/download_source.py \
-  "1706.03762" --output output/<project>/paper_src
+`init` 接受 arXiv 编号或论文链接、本地 PDF、已解包目录。本地路径在初始化时转为绝对路径。`acquire` 递归同步原始文件，保留目录层次。原件和工作副本同时发生冲突时，先核对差异。
 
-# 或 PDF → Markdown（MinerU，需 GPU）
-# 调用 pdf-to-markdown 技能
-```
-
-产物：`paper_src/`（TeX + Figures）或论文 Markdown。
-
-**门槛**：Markdown 可读、公式为 LaTeX、图片路径有效。失败则回退直接读 PDF。
-
----
+arXiv 路线运行 `.zcode/skills/paper-download-arxiv-paper-source/scripts/download_source.py`，将运行目录作为 `--output`，脚本在其下生成 `paper_src/`。检查源码或脚本明确标识的 PDF_ONLY 结果后登记凭据。本地 PDF 需要结构化时运行 `pdf-to-markdown` 并登记 `paper_src/paper.md`。若直接核对 PDF，执行 `python -m paperpipe decide acquire pdf-to-markdown --reason "原文可直接核对，保留 PDF 版面" --run-dir output/demo`，理由按实际情况填写。
 
 ## 5. 阶段 2 · 深度解读
 
@@ -189,33 +168,14 @@ uv run --no-project python .zcode/skills/paper-download-arxiv-paper-source/scrip
 
 ---
 
-## 8. 阶段 5 · 发布
+## 8. 阶段 5 · 验收
 
-```bash
-# 封面（16:10 海报）
-# 调用 paper-video-cover
+技术、内容和观看三项分开验收，细则见 §10.7。`5-video-final/final.mp4` 是交付成片。技术检查通过后完成独立人工复核。发现问题时回到责任角色修订，重新核验改动所影响的预览、渲染及 QA。
 
-# B 站投稿（先 dry-run）
-# 调用 paper-bilibili-uploader --dry-run
-```
+## 9. 阶段 6 · 复盘、人审及可选发布
 
-成片技术 QA 可选：`video-qa-frameproof`（空帧/冻结/编码）、
-`video-technical-review` / `layout-safety-review`（内容与版式）。
-
----
-
-## 9. 阶段 6 · 复盘
-
-调用 `video-retrospective`，产出：
-
-- `6-review/retrospective.md`：一句话结论、6 维打分（带证据）、有效/无效做法、数据、下一支默认值；
-- `6-review/lessons.md`：累积可迁移规则；
-- 至少把 1 条规则写回 `prompt-forge` 禁止清单 / `remotion-video` 铁律 / `paper-explain` 质量底线；
-- `pipeline-state.json` 标记 `retrospective: done`。
-
-**没有复盘不算交付。**
-
----
+`video-retrospective` 在 `6-review/retrospective.md` 中按解释力、视觉表现、音画同步、技术卫生、内容密度、节奏给出 0–10 整数分与证据。低于 8 分须在证据列写明整改决定。`6-review/lessons.md` 至少一条 `- [类别] 规则及目标技能名`，将规则写回具体技能。人审通过后再交付。
+发布独立于视频交付，具体命令见 §15。
 
 ## 10. 目录约定
 
@@ -268,7 +228,7 @@ output/<project>/
 
 | 规则 | 触发条件 | 硬指标 | 失败行为 |
 |---|---|---|---|
-| **例子 3D 化**（技能 `threejs-visual-example`） | 视频交付目标 + 例子涉及具象对象（检测目标/物理实体/几何结构） | 具象对象例子必须有 three.js 3D 建模演示（低多边形即可），3D 主体 ≥35% 画面；**纯表格/纯数字读数例示 = 0**（表格只允许作为 3D 主体旁的伴随标注）；3D 场景 ≥1 次慢环绕/推拉 | figures 阶段 waiting_for_agent 退回重做 |
+| **例子 3D 化**（技能 `threejs-visual-example`） | 视频交付目标 + 例子涉及具象对象（检测目标/物理实体/几何结构） | 具象对象例子必须有 three.js 3D 建模演示（低多边形即可），3D 主体 ≥35% 画面；**纯表格/纯数字读数例示 = 0**（表格只允许作为 3D 主体旁的伴随标注）；仅在有助于解释空间关系时运镜 | figures 阶段 waiting_for_agent 退回重做 |
 | **3D 确定性** | 使用 three.js | 动画挂可 seek 时间轴（GSAP onUpdate/代理对象），禁自走时钟/随机/Date.now；three.module.js 本地化 assets/vendor/（禁 CDN） | render/qa 阶段 failed |
 | **零遮挡布局** | 所有成片 | hyperframes check 的 layout 段或 layout-safety-review：`content_overlap` / `container_overflow` error = 0；报告落 `5-video-final/layout_audit.json` | qa 阶段 failed_permanent |
 | **3D 豁免** | 抽象数学例子（无具象对象） | route-decision 写明 reason（stage=figures, skill=threejs-visual-example, decision=skipped） | 缺豁免记录 → figures waiting_for_agent |
@@ -330,7 +290,7 @@ output/<project>/
 
 | 验收 | 检查什么 | 通过证据 |
 |---|---|---|
-| 技术验收 | 流/规格/faststart/响度 + 布局审计 + **黑帧 blackdetect + 冻结帧 freezedetect（真停摆判据 n=0.0008 d≥8；全静止段 ≤8s 硬规则，见 motion-doctrine）**（执行器真实执行，布局 error 不得带病 passed） | qa_report.json 实测数据 |
+| 技术验收 | 流/规格/faststart/响度 + 布局审计 + **黑帧 blackdetect + 冻结帧 freezedetect（真停摆判据 n=0.0008 d≥8；全静止段 <8s 硬规则，见 motion-doctrine）**（执行器真实执行，布局 error 不得带病 passed） | qa_report.json 实测数据 |
 | 内容验收 | 数值→几何映射与轴刻度同基准（ch18 教训：75 的柱在 0-80 轴 = 75/80×轴高）；教学示意标注示意性质 | `content-mapping-review` receipt（缺失 → waiting_for_agent） |
 | 观看验收 | 构图/可读性/节奏/解释效果 | 带时间码问题清单（导演+用户；创作 agent 不自评） |
 
@@ -362,7 +322,7 @@ output/<project>/
 | freezedetect 把缓慢推拉判成死帧 | n=0.003 误判 0.1-0.2%/帧慢漂移（实测 17K 像素/秒可见缓移） | 真停摆判据 n=0.0008（逐帧 identical）+ 代理渲染实测动效幅度 |
 | 标签全部飞到场景中心 | labelLayer 用 `anchor.position`（父局部坐标）当世界坐标投影 | 改 `getWorldPosition()`（round28；改规范源再同步 run） |
 | 两个标签永续对调位置（闪烁） | 逐 item 独立迟滞互相推挤，逐帧重排打架 | labelLayer 两阶段确定性放置 + sticky sortY（round28） |
-| final.mp4 过期但缓存仍命中 | 缓存幂等只看"存在"（final 落后 raw 38 分钟蒙混过关实测） | 缓存新鲜度断言：final 必须 mtime 新于 raw（round26） |
+| final.mp4 过期但缓存仍命中 | 缓存幂等只看"存在"（final 落后 raw 38 分钟蒙混过关实测） | 缓存新鲜度断言：核对渲染指纹、最新凭据及 raw、母带和成片哈希 |
 | 渲染子进程找不到 ffmpeg / `-o` 写错目录 / 成片无声 | 依赖系统 PATH / 相对路径按子进程 cwd 解析 / BGM 只在缓存命中路径混入 | 执行器环境归一：捆绑 ffmpeg 前置注入子进程 PATH、`-o` 按 run 目录解析、`_ensure_bgm` 缓存/非缓存双路共用 + `render.bgm` 配置（round24-26） |
 | esbuild 打包后运行 404 | three.module.js 依赖 three.core.js，gltfloader 依赖 utils；缺文件或缺 alias | `--alias:three=./three.module.js` + 全部依赖同目录 staging（assets/lib3d/ 已备齐） |
 
@@ -420,27 +380,7 @@ output/<project>/
 
 ## 13. 一页速查
 
-```bash
-# 0 风格：对话里问，或用选择器
-start design-picker.html
-
-# 0.5 写合同（技能内完成）
-# 1 下载源码
-uv run --no-project python .../download_source.py 1706.03762 --output paper_src
-# 2 解读（技能内完成）
-# 3 图解（技能内完成）
-# 4 成片
-cd output/<project> && uv run --no-project --with edge-tts python tts_build.py
-uv run --no-project --with numpy python make_bgm.py
-cd remotion-studio
-npx remotion still <Comp> out/f.png --frame=3600     # 静帧先行
-npx remotion render <Comp> out/v.mp4 --concurrency=4
-ffmpeg -i out/v.mp4 -c:v libx264 -pix_fmt yuv420p -color_range tv \
-  -colorspace bt709 -af "loudnorm=I=-16:TP=-1.5:LRA=11" -c:a aac -b:a 192k final.mp4
-# 6 复盘（技能内完成）
-```
-
----
+在支持工作区技能的客户端使用 `/paper-video <PDF|arXiv|目录> [design.json]`。只需解读时用 [README 快速上手](README.md#快速上手) 的 `md` 示例。手动推进和断点恢复见 §15，目录索引见 [组件地图](WORKFLOW-MAP.md)。
 
 ## 14. 社媒切片流水线（60s 短视频 · v7 起可用）
 
@@ -490,11 +430,12 @@ $FF -i raw.mp4 -c:v libx264 -preset slow -profile:v high \
 
 ---
 
+<a id="paperpipe"></a>
 ## 15. paperpipe 统一执行器（v2）
 
 把整条流水线从"自然语言约定"升级为可执行的状态机。**四层职责**：paper-explain 路由器 →
 技能层 → 子智能体层（handoff）→ 执行器（只管 DAG/状态/哈希/机器门禁，验证 receipt，不假装调用技能）。
-**唯一事实源：`paperpipe/registry/{routes,skills,agents,contracts}.yaml`** —— 路由表、72 技能注册、
+**唯一事实源：`paperpipe/registry/{routes,skills,agents,contracts}.yaml`** —— 路由表、74 技能注册、
 14 个子智能体角色、阶段合同（requires/条件技能/机器门/人工门）全部从注册表读取。
 
 9 阶段 DAG：`intake → brief → acquire → xray → figures → render → qa → retrospective → publish`
@@ -504,7 +445,7 @@ $FF -i raw.mp4 -c:v libx264 -preset slow -profile:v high \
 `pending / running / waiting_for_agent / waiting_for_human / passed / not_applicable / failed_retryable / failed_permanent`
 - `waiting_for_agent` = 等 agent 按技能产出；`waiting_for_human` = 人审门；二者**都停止下游**；
 - `failed_retryable`（transient 耗尽，可 retry）/ `failed_permanent`（需改内容或配置）；
-- `not_applicable` = target 不含此阶段（md→xray · figures→figures · video→qa · publish→publish 终止）；
+- `not_applicable` = target 不含此阶段（md→xray · figures→figures · video→qa 后复盘 · publish→publish 终止）；
 - 普通 `warn` 语义废除，警告进独立 `warnings` 列表。
 
 **门禁语义**：
@@ -531,177 +472,61 @@ $FF -i raw.mp4 -c:v libx264 -preset slow -profile:v high \
 含：输入/产物哈希、尝试计数、transient 指数退避重试、文件锁、`.partial` 原子写、
 `run.log.jsonl` 事件日志、状态文件内 audit trail、按输入哈希的幂等续跑。
 **legacy**：旧 schema（paperpipe-state/1、/2）的 run 冻结只读（status 打 LEGACY 标记），
-resume/retry/publish 拒绝，重建用 `init --force`。
+resume/retry/publish 拒绝，重做请使用新 `--run-id`。`init --force` 会删除原目录中的产物。
 
-### 命令
+### 新建与恢复
 
-```bash
-python -m paperpipe init 1706.03762 --run-id <id> --target video   # 建运行目录（--force 清空重建）
-python -m paperpipe run --auto                        # 执行 DAG 到第一个等待/失败处
-python -m paperpipe run --stage render,qa             # 子集（自动拓扑排序 + 前置检查）
-python -m paperpipe resume                            # 按输入指纹决定重跑范围（不清零失败历史）
-python -m paperpipe retry <stage>                     # 过前置门禁后显式重试
-python -m paperpipe status --json                     # 状态（机器可读，legacy 打标）
-python -m paperpipe validate --target video           # 注册表驱动：组件/引擎/技能/差集
-python -m paperpipe review --confirm                  # 人审门（程序化核对）
-python -m paperpipe publish --dry-run                 # 发布计划（默认）
-python -m paperpipe publish --confirm <run_id>        # 真实上传双门
-python -m paperpipe decide <stage> <skill> --reason "…"# 登记路由决策（未触发/未选中条件技能的豁免凭证）
-python -m paperpipe receipt <stage> <skill> --output p1 # 登记技能凭据（编排方侧技能真实执行后的合法入口）
+从仓库根目录执行。示例固定 `--run-dir`，防止同时维护多个项目时操作到其他项目。`init` 会保留已存在的运行级 `paperpipe.yaml`。使用选择器时将导出的配置放在 `output/demo/`，设计文档放在 `output/demo/0-brief/`。确认 `target`、`route` 与运行目标一致。
+
+```powershell
+python -X utf8 -m paperpipe validate --target video
+python -X utf8 -m paperpipe init 1706.03762 --run-id demo --target video
+python -X utf8 -m paperpipe run --run-dir output/demo
+python -X utf8 -m paperpipe status --json --run-dir output/demo
 ```
 
-测试十套件：`test_gates / test_receipts / test_handoff / test_dispatch / test_preview /
-test_review_publish / test_regressions / test_penetration / test_scenarios / test_triggers`
-（`python -X utf8 -m paperpipe.tests.<名>`，含 14 场景端到端验收 + 门禁穿透测试 + Round 4 触发谓词测试）。
+- `run`、`resume` 按依赖顺序停在首个等待或失败点。`status --json` 的 `next` 给出当前阶段、原因与建议命令，等待时 `next.evidence_needed` 列出尚缺或过期的技能凭据。全部通过时为 `null`。该命令显示已保存的进度，`resume` 才会重验缓存。
+- `run --stage intake,brief` 自动按拓扑排序。`retry <stage>` 显式重置本阶段的尝试次数。单跑时会复验未选中的依赖。输入、相关配置、合同、在途角色技能或交付物变更时，按提示更新证据。
+- `run`、`resume` 和 `retry` 遇到等待可返回 0，自动化程序仍需检查各阶段状态。阶段失败返回 1。`agents` 返回 2 表示交接尚未完成。并发写同一项目时，后来的写入方等待运行锁，超时后可再试。日志按事件追加到 `run.log.jsonl`。
+- 默认假设由执行器实际生成时可自动留证。手动访谈或选择器导入后登记 `receipt intake design-intake --output 0-brief/design-intake.md`。brief 骨架需由技能完成并登记 `receipt brief prompt-forge --output 0-brief/brief.md`。其他触发项按 §16 处理。命令片段前加 `python -m paperpipe`，末尾加 `--run-dir output/demo`。
 
----
+<a id="handoff"></a>
+## 15.1 子智能体交接
 
-## 15.1 多子智能体管线（14 角色注册 · 13 角入 handoff 派发环 · 三路并行 → 串行汇总 → 并行 QA）
+`run` 或 `resume` 生成信封。执行 `python -m paperpipe agents --stage xray --run-dir output/demo`，从可派发列表读取实际编号。以下命令中的尖括号内容须替换。
 
-> render_worker 由执行器本体承担（渲命令+tool receipt，不建信封自派）；release_reviewer
-> 在 publish handoff_plan（写 5-video-final/release_checklist.json，只验证不上传）。
-
-> 来源：用户要求"拆解论文解析、举例细化、建模、数据分别交给 subagent，最后汇总"。
-> 全部角色注册在 `paperpipe/registry/agents.yaml`（唯一事实源）；每阶段的 handoff 信封
-> 由 runner 自动创建（`ensure_stage_handoffs`），全部 passed 才能过阶段门。
-
-```
-论文输入 (arXiv / PDF)
-    │
-    ▼ acquire
-    │
-    ├──→ [researcher]  解析主稿 deep-read.md（机制点/会怎么坏/手算例/证据分级）
-    └──→ [fact_checker] 数字核查 ←── wave 1 并行
-         │
-         ▼ （deep-read 就绪）
-    ┌── wave 1（并行，四路独立）───────────────────────────────┐
-    │  [example_writer]     举例细化 → examples_spec.json      │
-    │  [data_viz_builder]   数据 3D 规格 → dataviz_spec.json   │
-    │  [style_director]     风格选型 → style_refs.json          │
-    │                       （341 风格库 code-animation-prompts）│
-    └───────────────────────────────────────────────────────────┘
-         ▼
-    [spec_enricher] 提示词丰富优化 → enriched_spec.json（串行熔炼）
-       · 合并去重 · 相机路径精确化 · 物体布点 · 检测框贴合
-       · 数据组件定位 · 字幕节拍对齐 · 特效指配 · style_ref 落章
-         ▼
-    ┌── wave 3（并行）─────────────────────────────────────────┐
-    │  [model_builder]      three.js 场景代码 → model_manifest │
-    │  [visual_planner]     图解登记表 → README.md              │
-    └───────────────────────────────────────────────────────────┘
-         ▼
-    [aggregator] 汇总组装 compositions + 时间轴 + 字幕（串行，零遮挡自检）
-         ▼
-    [render_worker] 渲染 → render-raw.mp4
-         ├──→ [technical_qa] 机器 QA    ←── 并行
-         └──→ [visual_qa] 布局审查       ←── 并行
-         ▼ 全部回传
-    [narration_editor] 旁白校对
-         ▼
-    [release_reviewer] 发布确认 → upload_ready
+```text
+python -m paperpipe handoff show <hid> --run-dir output/demo
+python -m paperpipe handoff finish <hid> --output <逗号分隔的产物路径> --response-file response.json --run-dir output/demo
+python -m paperpipe receipt xray paper-xray --output 2-xray/deep-read.md --run-dir output/demo
+python -m paperpipe resume --run-dir output/demo
 ```
 
-**调度查询**（编排方派子智能体前必看）：
+每个角色先 `show`，按返回的任务、提示词、必读技能和输入快照派发，角色交回后再 `finish`。产物相对运行目录，须覆盖 `output_paths` 全部文件。`--response-file` 指向实际回传文件，也可用 `--note` 传递实质结论。依赖、输入、技能或证据过期时 `agents` 显示 `stale`，按依赖顺序重新 `show`、派发和核验。旧项目缺少完整证据时也按此恢复。禁止代写生产产物或手工编辑凭据。
 
-```bash
-python -m paperpipe agents --run-dir output/<run-id>          # 派发波次/状态/下一步可派/卡点
-python -m paperpipe agents --stage figures --json             # 机器可读
-```
-
-输出示例：
-```
-stage=figures  all_passed=False
-派发波次（同波次可并行）:
-  wave 1: example_writer | data_viz_builder | style_director
-  wave 2: spec_enricher
-  wave 3: model_builder | visual_planner
-现在可派: example_writer, data_viz_builder
-卡在: spec_enricher←example_writer,data_viz_builder; model_builder←spec_enricher
-```
-
-退出码：全部 handoff passed → 0；仍有未完成 → 2（编排方据此决策）。
-
-**门禁语义**：每阶段 runner 自动创建 handoff 信封（`ensure_stage_handoffs`）；
-阶段 passed 前 `stage_handoffs_passed` **按 depends_on 拓扑**检查——
-每个 handoff 自身 passed 且其依赖也 passed；未满足依赖的标 `blocked_by(...)`
-→ 阶段 waiting_for_agent（消息列明谁 pending / 谁卡在谁身上）。
-
-**系统提示词**：12 个角色配了可执行提示词（`paperpipe/prompts/<role>.md`），
-`handoff.create` 自动把全文内联到 `request.json.system_prompt`——
-分派时直接取用，不需要另查文档。render_worker 是执行器机器角色（无需提示词），
-release_reviewer 的任务说明在 contracts publish handoff_plan。
-
-**隔离规则**：example_writer 与 data_viz_builder 写不同文件（examples_spec.json / dataviz_spec.json）；
-model_builder 串行吃两份规格；aggregator 串行汇总；pipeline-state.json 仅整合方写入。
-
----
-
-## 16. 技能调用门禁（72 技能 → 条件触发 + 可验证证据）
-
-> v2 重构：P0"全量强制"升级为**"条件触发 + 可验证证据"**——每条规则五字段
-> `触发条件 → 唯一责任技能 → 必需产物 → 验收判据 → 失败行为`，唯一事实源
-> `paperpipe/registry/contracts.yaml`。执行器用 receipt（`output/<run>/receipts/`）验证调用，
-> 不再接受"文档里提过技能名"。
-> **关键变化**：`flowchart` 与 `visual-explainer` 按内容形态**二选一**；
-> `motion-lab` 与 `wise-motion` 按运行时（HTML/CSS vs Remotion）**二选一**；
-> 未选中的写 route-decision（skipped + 理由）即可豁免。
-
-### 调用现状审计（2026-10-31）
-
-| 状态 | 数量 | 说明 |
-|------|------|------|
-| 已调用 | 15 | design-intake / prompt-forge / paper-download / paper-xray / remotion-video / video-retrospective / video-qa-frameproof / motion-lab / wise-motion / humanize-writing / design-taste-frontend / video-production-guide / paper-bilibili / paper-video-cover / paper-explain |
-| **应调未调** | **17** | ↓ 见 P0/P1 矩阵 |
-| 路线未走 | 8 | beamer/slides/hyperframes/知识科普/商业片等（路线 B/D/E 未走，合理） |
-| 领域不符 | 25 | UI 演示/协议图/变更日志/代码 MV 等与论文讲解无关（合理闲置） |
-
-### 强制调用矩阵
-
-| pipeline 阶段 | 技能 | 级别 | 当前状态 | 强制规则 |
-|---|---|---|---|---|
-| **阶段 1 获取** | `pdf-to-markdown` | **P0** | ❌ 直接读 tex 跳过了 MD 转换 | 渲染前必须有 `1-acquire/paper.md`；没有→acquire 阶段 failed |
-| **阶段 1 获取** | `paper-download-arxiv-paper-source` | P0 | ✅ 已用 | 维持 |
-| **阶段 2 深读** | `paper-xray` | P0 | ✅ 已用 | 维持 |
-| **阶段 3 图解** | `motion-doctrine` | **P0** | ❌ 从未读过；动效法则全部凭感觉 | 写第一行动效代码前必须读完并写读后摘要到 brief |
-| **阶段 3 图解** | `flowchart` | **P0** | ❌ AI/ML 机制图从未查 | 每个机制点先查是否有现成范式可改造 |
-| **阶段 3 图解** | `visual-explainer` | **P0** | ❌ 通用 HTML 图解从未查 | 同上 |
-| **阶段 3 图解** | `dynamic-archify` | P1 | ❌ 工程架构图 | 涉及系统架构时查 |
-| **阶段 3 图解** | `anatomy` | P1 | ❌ 等距 SVG 物理插画 | 涉及物理直觉时查 |
-| **阶段 3 图解** | `scholar-notes` | P2 | ❌ 手写笔记风 | 按需 |
-| **阶段 3 图解** | `card-theater` / `stacked-data-cards` / `ppt-animation` | P2 | ❌ | 按需 |
-| **阶段 3 动效** | `motion-lab` | P0 | ⚠️ 注册了但只查了 1 次 | 每章动效先查（EP04 已固化此规则） |
-| **阶段 3 动效** | `wise-motion` | P0 | ⚠️ 同上 | 同上 |
-| **阶段 3 审美** | `design-taste-frontend` | **P0** | ❌ 写了在文档里但从未实际读 | 生成前必须读并写审美清单 |
-| **阶段 4 动效精调** | `cut-the-curve` | **P0** | ❌ 缓动曲线全凭感觉 | 渲染前必须读并检查 easing |
-| **阶段 4 转场** | `seam-craft` | P1 | ❌ 转场接缝凭感觉 | 有转场的镜头必须读 |
-| **阶段 4 大字** | `oversized-cursor` | P2 | ❌ | 有光标驱动时查 |
-| **阶段 4 字幕** | `captions-overlay` | P1 | ❌ 字幕全手写样式 | 每次渲染前查是否有更好的字幕方案 |
-| **阶段 4 QA** | `video-qa-frameproof` | **P0** | ❌ 用自写 QA 替代；缺帧级检测（空帧/冻结/花屏） | paperpipe qa 通过后必须跑一次 |
-| **阶段 4 QA** | `video-technical-review` | **P0** | ❌ 从未跑 | QA 后人工审查前跑一次 |
-| **阶段 4 QA** | `layout-safety-review` | **P0** | ❌ 遮挡全靠静帧肉眼 | 渲染后必须跑（本可自动检出 EP02/k07 的裁切） |
-| **阶段 5 发布** | `paper-video-cover` | **P0** | ❌ 四支视频都没有封面 | 发布前必须生成 16:10 封面 |
-| **阶段 6 复盘** | `video-retrospective` | P0 | ✅ 已用 | 维持 |
-| **阶段 6 复盘** | `video-artifact-intake` | P1 | ❌ 产物清点未用 | 复盘前清点产物 |
-| **阶段 6 复盘** | `review-bundle` | P2 | ❌ | 按需 |
-| **全片参考** | `video-shot-demos` / `video-shots` / `swiss-shot-demos` | P1 | ❌ 镜头参考从未查 | 每种新镜头类型先查 demo |
-| **全片参考** | `design-picker.html` | P0 | ⚠️ EP01 用过，后续跳了 | 每集必须在设计访谈时走一遍 |
-
-### 路线专属（按需，当前项目未走）
-
-| 技能 | 路线 |
+| 阶段 | 顺序与交接责任 |
 |---|---|
-| `knowledge-explainer-skill` | A 文稿→动画 |
-| `paper-to-beamer` + `paper-slides-to-video` | B 学术幻灯片 |
-| `hyperframes` + `hyperframes-cli` + `remotion-to-hyperframes` | D HTML 动画 |
-| `business-motion-film` / `product-launch-motion` | E 商业片 |
-| `network-protocol-viz` | 协议类论文 |
-| `hell-grind-aigc-skill` | 需 AI 生图时 |
+| xray | researcher → fact_checker。后者独立核查定稿，输出为其信封内 `response.json`。错误退回原作者，修订后重新核查 |
+| figures | example_writer、data_viz_builder、style_director 并行 → spec_enricher → model_builder 与 visual_planner 可并行。批量建模前导演审三张真实风格帧。visual_planner 产出 `shot_plan.json` 和登记表初版 |
+| render | aggregator 组装时间轴、字幕并从规格自动刷新登记表 → narration_editor 独占 `4-video/narration.json`。两者共用 `enriched_spec.narration_cues`。render_worker 由执行器承担 |
+| qa | 机器检测后派 technical_qa 与 visual_qa 并行，各写自己的报告。另核对内容映射 |
+| publish | release_reviewer 核对本次成片、封面和复盘并交回 `5-video-final/release_checklist.json`，无上传权限 |
 
-### 与领域无关的技能（合理闲置）
+### 预览、验收和发布
 
-`phone-ui-demos` / `win11-ui-demos` / `ui2v-motions` / `code-mv-render` / `opus-video-skills` / `lemo-opuscar` / `sustech-beamer-theme-fix` / `changelog-video` / `skill-catalog`（agent 发现用）/ `package-review-prompt` / `source-media-signals` / `segment-*` / `compare-video-runs` / `pdf-to-markdown`（GPU 依赖）
+1. `run --stage render` 创建组装与旁白信封。HyperFrames 按 `render.cwd` 收集宿主页、字幕页，`output_globs` 自动纳入章节页。Remotion 配置合成 ID 和非空 `render.sources`，工作区源码用 `root:` 前缀。两条路线都需交回 `3-figures/README.md`。登记表若变化，重新核实绑定旧版的技能凭据。
+2. 完成 `humanize-writing`、`captions-overlay` 并登记真实产物后，`preview` 生成全片预览，`preview --serve 8765` 启动本地审看服务。`revise add` 登记意见，责任角色修订后 `revise resolve`。`preview --chapters 5` 可补拍，确认仍要求全片覆盖。素材、源码、预览页、帧、意见或凭据变化后，重新生成并请用户审看，获同意后 `preview --confirm`。
+3. `resume` 由执行器渲染和封装。短音轨补静音保留画面，听审仍须检查结尾。技术报告、角色复核与 `content-mapping-review` 都通过后，按 §9 完成复盘，登记 `receipt retrospective video-retrospective --output 6-review/retrospective.md,6-review/lessons.md`。用户看过并验收后 `review --confirm`，再 `resume`。确认绑定成片、QA 报告和复盘。
+4. 只有用户要求发布时执行 `run --target publish`。准备封面并登记所用文件，完成发布复核，执行 `publish --dry-run`。只有获得明确上传授权才执行 `publish --confirm demo`。缺少 `publish.command` 只会生成准备状态。授权只对当前命令有效，超时或回执异常时先核对平台记录。
+5. 已上传时检查 `uploaded` 和 `5-video-final/upload_receipt.json`。若阶段仍等待技能凭据，按实际调用登记 `paper-bilibili-uploader` 等凭据后 `resume`。已有上传记录时禁止重复投递。
 
-### P0 缺失对质量的影响（实际案例）
+## 16. 技能调用门禁
+
+`registry/contracts.yaml` 的 `conditional_skills` 给出触发谓词、产物、验收条件和失败动作。`before_render` 要求在耗时渲染之前完成，`after_upload` 只在真实上传后验收。`hard: true` 禁止用跳过理由替代。其他已触发但未选的技能用 `decide` 说明理由。Blender 帧由 model_builder 交接，预览与渲染共用输入清单，排除预览包、原片、母带和成片。`physics_sim: true` 的每章都须具备 `4-video/blender/chXX/frame_NNNN.png` 连续序列与后续 remux 证据。
+
+`receipt` 只在实际使用技能后执行。新凭据记录产物哈希，按编号复验最新一份。`receipt_outputs` 指明必需文件，`receipt_inputs` 指明要绑定的输入，例如 `content-mapping-review` 自动绑定本次 `5-video-final/final.mp4`。素材变更时须重新检查产物并登记，不能沿用旧凭据。`python -X utf8 -m paperpipe validate --target video` 复核路由、技能目录、打包清单和依赖。根目录用 `python -X utf8 -m pytest -q` 或 `python -X utf8 -m unittest discover -s paperpipe/tests` 运行回归。
+
+### 历史案例与教训
 
 | 跳过的技能 | 实际后果 |
 |---|---|

@@ -4,8 +4,8 @@
 共 **74 个技能**，注册在 `.zcode/skills/`（workspace 级，在本仓库目录下启动 agent CLI 即装即用）；
 路由表/阶段合同/子智能体角色的唯一事实源在 `paperpipe/registry/*.yaml`，由 `paperpipe` 执行器按其验证。
 
-> **状态：流水线已端到端跑通**——intake→brief→acquire→xray→figures→render→qa→retrospective→publish
-> 九阶段 DAG，全部门禁由执行器机器校验（receipts 凭据 + handoff 哈希溯源）。
+> 从 [工作流总纲](WORKFLOW.md) 查看交付条件，在 [组件地图](WORKFLOW-MAP.md) 查找命令和文件。
+> 默认生成视频到复盘与人工验收。上传需要用户单独授权。
 
 ## 安装
 
@@ -27,24 +27,18 @@ python -X utf8 -m paperpipe --help    # 执行器自检
 
 ## 论文讲解工作流
 
-总编排技能是 **`paper-explain`**（直接说"帮我讲这篇论文 / 把这篇论文做成视频"即可触发）：
+`paper-explain` 按需求选择目标。`/paper-video` 默认走 HyperFrames，定制 Remotion 可指定 `--route remotion`。
 
-```
-        ┌──────── 生成画面之前 ────────┐
-PDF/arXiv ─▶ [0.5 提示词锻造] ─▶ [1 获取] ─▶ [2 深度解读] ─▶ [3 图解]
-              prompt-forge       arXiv/MinerU   paper-xray
-                                                              │
-            [6 复盘] ◀─ [5 发布] ◀─ [4 成片] ◀────────────────┘
-        video-retrospective  cover/B站   四条路线
-```
+| 想得到什么 | 目标 | 执行范围 |
+|---|---|---|
+| 深度解读、笔记 | `md` | 获取论文 → 深读 → 独立核查 |
+| 图解 | `figures` | 设计访谈 → brief → 获取 → 深读与核查 → 图解与镜头规划 |
+| 视频 | `video` | 图解流程 → 组装与旁白 → 人工预览 → 渲染 → 技术、内容、观看验收 → 复盘与人审 |
+| 发布 | `publish` | 视频流程 → 封面与发布复核 → 预演 → 显式确认上传 |
 
-三个**强制阶段**：
-- **0 设计访谈（`design-intake`）**：用结构化问卷或可视化选择器问清视觉语言、主色、
-  动效、声音、时长、画幅、受众，产出 `design-intake.md`。
-- **0.5 提示词锻造（`prompt-forge`）**：先出三套差异化方案 + XML brief（含禁止清单与 8 分制验收），
-  定稿后才允许写代码、渲帧；旁白先过 `humanize-writing` 去 AI 味。
-- **6 复盘（`video-retrospective`）**：验收后必须写 retrospective + lessons，并把至少 1 条硬规则写回技能；
-  没复盘不算交付。
+制作视觉内容前，先用 `design-intake` 确定风格、主色、动效、声音、时长、画幅和受众。
+`prompt-forge` 给出三套方案、XML brief、禁止清单与可判定的验收问题。定稿后才能写动画代码或渲帧。
+旁白进 TTS 前经 `humanize-writing` 处理。验收后将至少一条复盘规则写回对应技能。
 
 成片四条路线：**A** `knowledge-explainer-skill`（文稿→动画 mp4，快）·
 **B** `paper-to-beamer`+`paper-slides-to-video`（学术幻灯片配音，正式）·
@@ -129,7 +123,7 @@ PDF/arXiv ─▶ [0.5 提示词锻造] ─▶ [1 获取] ─▶ [2 深度解读]
 | `captions-overlay` | HyperFrames 官方方法论 | 有字幕的成片 |
 | `changelog-video` | HyperFrames 官方方法论 | 版本变更视频，领域不符 |
 | `motion-lab` | 引擎检出（Motion.Lab） | HTML/CSS 运行时动效（先查库再动手） |
-| `wise-motion` | 引擎检出（[WiseWong6/wise-motion](https://github.com/WiseWong6/wise-motion)，Apache-2.0） | Remotion 运行时动效（先查库再动手） |
+| `wise-motion` | 引擎检出（[WiseWong6/wise-motion](https://github.com/WiseWong6/wise-motion)，Apache-2.0） | Remotion 运行时动效（仅用户点名时使用） |
 | `code-animation-prompts` | 引擎检出（[XiaoyeCodes/code-animation-prompts](https://github.com/XiaoyeCodes/code-animation-prompts)） | 341 种代码动画风格库（193 静帧 + Canvas 参考实现 + 离线挑选器）——风格选型与视频/图解视觉语言参考 |
 
 ### 质检与发布（11）
@@ -194,18 +188,31 @@ papervideo/
 
 ## 快速上手
 
+在仓库根目录执行以下示例。首次运行需要能访问 arXiv，也可以把论文编号换成本地 TeX 目录或 PDF 路径。
+
+```powershell
+python -X utf8 -m paperpipe validate --target md
+python -X utf8 -m paperpipe init 1706.03762 --run-id demo --target md
+python -X utf8 -m paperpipe run --run-dir output/demo
+python -X utf8 -m paperpipe status --json --run-dir output/demo
+```
+
+`run` 到第一个等待点即停。按 `next` 查看所需操作，依照 [派发流程](WORKFLOW.md#handoff) 完成深读、核查及技能登记，再执行 `python -X utf8 -m paperpipe resume --run-dir output/demo`。重做请另取运行编号，避免覆盖原有结果。
+
+在根目录运行 `python -X utf8 -m unittest discover -s paperpipe/tests` 或 `python -X utf8 -m pytest -q` 检查执行器。
+
 - **讲透一篇论文**：对 agent 说「帮我讲透这篇论文 <PDF/arXiv 链接>」→ 走 paper-xray。
 - **做成讲解视频**：「把这篇论文做成讲解视频」→ paper-explain 全程，按意图路由
   （快速视频=路线 A · 定制=路线 C 默认 · 一键出片=`/paper-video`，路由表唯一事实源
   `paperpipe/registry/routes.yaml`）。
 - **画模型/机制图**：「画个动画图讲清这篇论文的模型结构」→ `flowchart` / `dynamic-archify`。
 - **学习笔记页**：「把这篇论文做成学霸笔记」→ `scholar-notes`。
-- **自定义动画**：`remotion-studio/` 里 `npm install && npm run studio` 预览，`npm run render` 出片。
+- **自定义动画**：`remotion-studio/` 里 `npm install && npm run studio` 预览，成片由 paperpipe 在预览确认后渲染。
 - **一键 B 站**：用 `paper-to-bilibili`（slides/video/bilibili 三模式）。
 
 ## 环境依赖
 
-Node.js 20.10+、Git Bash。按需：MinerU（GPU，pdf-to-markdown 用）、
+本地 TeX 深读使用 Python 3.11+。视觉工作流另需 Node.js 20.10+、uv，视频还需 FFmpeg 与 FFprobe。按需：MinerU（GPU，pdf-to-markdown 用）、
 ffmpeg 与 edge-tts（paper-slides-to-video 用）、LaTeX（beamer 编译用）、Chrome/Chromium（anatomy 自检用，Remotion 已自带 headless shell）。
 网络直连 raw.githubusercontent.com 不畅时，可用镜像前缀（如 `https://ghproxy.net/https://raw.githubusercontent.com/...`）加速补取。
 

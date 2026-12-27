@@ -201,7 +201,7 @@ def main():
         with open(ctx2.out("5-video-final", "final.mp4"), "wb") as f:
             f.write(b"\x00")
         res = RenderAdapter().check(ctx2)
-        check("remux 凭据 + final 存在 → passed", res.status == "passed", str(res.status))
+        check("remux 凭据 + final 存在仍需预览过审", res.status == "waiting_for_human", str(res.status))
 
         print("T9 decide CLI 拒绝硬触发豁免")
         import subprocess
@@ -244,6 +244,7 @@ def main():
               any("exempt_reason" in x for x in ex_bad), str(ex_bad))
         from paperpipe.adapters import validate_review
         ctx = make_ctx(tmp, "t11")
+        atomic_write_text(ctx.out("5-video-final/qa_report.json"), '{"issues": []}')
         os.makedirs(ctx.out("6-review"), exist_ok=True)
         atomic_write_text(ctx.out("6-review/retrospective.md"),
                           "# R\n## 一句话结论\n好\n## 六维打分\n| 维度 | 分 | 证据 |\n|---|---|---|\n"
@@ -259,6 +260,8 @@ def main():
         ok, problems, _ = validate_review(ctx)
         check("lessons 无写回目标技能 → 拒绝", not ok and any("写回目标" in x for x in problems), str(problems))
         atomic_write_text(ctx.out("6-review/lessons.md"), "# L\n- [节奏] 结论时长压缩，写回 remotion-video 铁律 —— 来源\n")
+        RC.write_skill_receipt(ctx, "retrospective", "video-retrospective", "revised",
+                               ["6-review/retrospective.md", "6-review/lessons.md"], agent_id="human")
         ok, problems, _ = validate_review(ctx)
         check("lessons 指向已注册技能 → 通过", ok, str(problems))
 
@@ -336,44 +339,30 @@ def main():
         shutil.rmtree(rd, ignore_errors=True)
 
         print("T15-R13 渲染缓存命中同样过预览门 / 后处理 / 预算语义")
-        ctx = make_ctx(tmp, "t15")
-        ctx.cfg["render"] = {"mode": "hyperframes", "cwd": "4-video/hf",
-                             "command": ["npx", "hyperframes", "render", "-o", "out.mp4"],
-                             "sources": ["4-video/hf/**"]}
-        atomic_write_text(ctx.out("4-video", "narration.json"), json.dumps({
-            "schema": "narration/1", "total_seconds": 4.0, "shots": [
-                {"chapter": 0, "duration": 4.0,
-                 "sentences": [{"text": "网格如何切分图像。", "start": 0.5, "seconds": 3.0, "audio": None}]}]}))
-        os.makedirs(ctx.out("4-video"), exist_ok=True)
-        with open(ctx.out("4-video", "render-raw.mp4"), "wb") as f:
-            f.write(b"\x00")
-        import hashlib as _hl
-        from paperpipe.adapters import RenderAdapter as _RA
-        src = _hl.sha256()
-        for spec in sorted(_RA().inputs(ctx)):
-            base = ctx.root if spec.startswith("root:") else ctx.run_dir
-            pat = spec[5:] if spec.startswith("root:") else spec
-            import glob as _g2
-            ms = sorted(_g2.glob(os.path.join(base, pat), recursive=True)) if any(c in pat for c in "*?[") else [os.path.join(base, pat)]
-            for p in ms:
-                if os.path.isfile(p):
-                    from paperpipe.util import sha256_file as _sf2
-                    src.update(p.encode()); src.update(_sf2(p).encode())
+        from paperpipe.tests.test_preview_images import fake_snap, make_ctx as preview_ctx
+        from paperpipe.runner import fingerprint
+        ctx = preview_ctx(tmp, "t15")
+        raw = ctx.out("4-video/render-raw.mp4")
+        atomic_write_text(raw, "raw")
+        ctx.rs.register_artifact("render", raw, "video-raw")
         RC.write_tool_receipt(ctx, "render", "hyperframes-render", ["npx"], 0,
-                              output_paths=["4-video/render-raw.mp4"], extra={"src_fp": src.hexdigest()})
-        res = _RA().run(ctx)
+                              output_paths=["4-video/render-raw.mp4"], extra={"src_fp": fingerprint(ctx, "render")})
+        res = RenderAdapter().run(ctx)
         check("缓存命中但预览门未过 → waiting_for_human（不绕门）",
               res.status == "waiting_for_human" and "缓存命中同门" in (res.error.message if res.error else ""),
               str(res.status) + " " + str(res.error and res.error.message)[:90])
         from paperpipe import preview as P
-        P.generate(ctx)
+        P.generate(ctx, snap_runner=fake_snap)
         P.confirm(ctx, by="导演")
-        os.makedirs(ctx.out("5-video-final"), exist_ok=True)
-        with open(ctx.out("5-video-final", "final.mp4"), "wb") as f:
-            f.write(b"\x00")
-        res = _RA().run(ctx)
+        for path, kind in (("4-video/audio_master.wav", "audio-master"), ("5-video-final/final.mp4", "video-final")):
+            atomic_write_text(ctx.out(path), kind)
+            ctx.rs.register_artifact("render", ctx.out(path), kind)
+        res = RenderAdapter().run(ctx)
         check("门过 + final 已在 → 缓存 passed", res.status == "passed"
               and res.data.get("cached") is True, str(res.status) + str(res.data))
+        check("只读取渲染缓存不补签技能凭据", not RC.skill_receipts(ctx, "render", "hyperframes"))
+        atomic_write_text(ctx.out("5-video-final/final.mp4"), "unverified replacement")
+        check("成片替换使渲染缓存失效", RenderAdapter().check(ctx).status != "passed")
 
         print("T16-R13 loudnorm 参数符号归一")
         from paperpipe.adapters import _loudnorm_args

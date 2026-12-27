@@ -7,7 +7,7 @@ test_review_publish / test_receipts / test_handoff / test_gates）：
   T3 路径越界：register_artifact 拒绝运行目录外文件；run-id 白名单
   T4 target 终止阶段：md/figures/video/publish 终点正确
   T5 状态契约：schema v3、8 状态、旧 schema 标记 legacy
-  T6 注册表一致：manifest 数 = 本地技能数 = registry 数 = 66
+  T6 注册表一致：manifest、本地技能、registry 三方集合一致
 """
 from __future__ import annotations
 import json, os, sys, tempfile, shutil
@@ -102,13 +102,14 @@ def main():
         rs_old.data["schema"] = "paperpipe-state/2"
         check("旧 schema → legacy", rs_old.is_legacy)
 
-        print("T6 注册表一致（72）")
+        print("T6 注册表一致")
         man = json.load(open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
             os.path.abspath(__file__)))), "pack", "paper-explain-skills-pack.json"), encoding="utf-8"))
         local = set(os.listdir(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
             os.path.abspath(__file__)))), ".zcode", "skills")))
-        check("manifest 数 = 本地数 = registry 数 = 72",
-              man["count"] == len(local) == len(man["install"]["skillDirs"]) == len(registry.skill_ids()) == 72,
+        check("manifest、本地、registry 技能集合一致且无重复",
+              man["count"] == len(local) == len(man["install"]["skillDirs"]) and
+              set(man["install"]["skillDirs"]) == local == registry.skill_ids(),
               f"{man['count']}/{len(local)}/{len(registry.skill_ids())}")
         reg_problems = registry.validate_registry(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
         check("registry 双向差集为空", not reg_problems, str(reg_problems))

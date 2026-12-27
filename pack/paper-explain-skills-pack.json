@@ -1,7 +1,7 @@
 {
   "name": "paper-explain-skills-pack",
   "version": "1.0.0",
-  "description": "PaperVideo paper explain skills pack: 72 skills + WORKFLOW.md + design-picker.html. Skills-only artifact; paperpipe ships in the workspace pack (papervideo-workspace-pack.zip).",
+  "description": "PaperVideo paper explain skills pack with WORKFLOW.md and design-picker.html. The workspace pack also includes paperpipe.",
   "skillsRoot": ".zcode/skills",
   "count": 74,
   "install": {

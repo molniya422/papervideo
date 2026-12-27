@@ -55,7 +55,7 @@ version: 1.0.0
 <storyboard>逐镜头表：秒数 / 画面 / 旁白要点 / 3D 主体</storyboard>
 <tech>渲染栈、分辨率、帧率、音频方案</tech>
 <pitfalls>已知坑：字体未加载、热力图色彩空间、缩放层级…</pitfalls>
-<acceptance>可打分的验收标准（见第 4 步）</acceptance>
+<acceptance>可判定的验收问题（见第 5 步，制作前不打分）</acceptance>
 ```
 
 ### 3. 写"具体"的禁止清单

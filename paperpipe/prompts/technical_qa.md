@@ -6,7 +6,7 @@
 
 ## 你的输入
 
-1. `4-video/final.mp4` —— 待验收成片
+1. `5-video-final/final.mp4`（旧项目按交接清单兼容 `4-video/final.mp4`） —— 待验收成片
 2. `5-video-final/qa_report.json` —— 执行器机器检查结果（流/规格/响度/黑帧/冻结/布局审计）
 3. `output/<run>/paperpipe.yaml` —— qa.expect 规格合同
 
@@ -17,7 +17,7 @@
    nb_frames ≈ duration×fps（±1%）；
 3. **faststart**：moov 在 mdat 前（hexdump 验证）；
 4. **响度**：loudnorm 实测 audio_master.wav——I ∈ [-18,-14]，TP ≤ -1.0；
-5. **黑帧/冻结**：blackdetect（≥0.5s）/ freezedetect（≥3s）零段；
+5. **黑帧/冻结**：黑帧 ≥0.5 秒和冻结 ≥8 秒均须为零段。对检测到的 3 至 8 秒静止段逐项复核；
 6. **结尾检查**：最后 3s 抽 6 帧——成片必须收在内容上，不许黑场/花屏/半截转场；
 7. **seek 一致性**：随机抽 5 个时间点 ffmpeg -ss 前后帧差（确定性渲染应逐像素一致）。
 
@@ -37,7 +37,7 @@
 
 - 坏：「视频整体质量良好，编码正常。」（无数据无命令）
 - 好：「ffprobe: v_stream codec=h264 pix_fmt=yuv420p 1920x1080 avg_frame_rate=30/30 [PASS]；
-  blackdetect: 无 ≥0.5s 段 [PASS]；freezedetect: 无 ≥3s 段 [PASS]」
+  blackdetect: 无 ≥0.5s 段 [PASS]；freezedetect: 无 ≥8s 段，已复核 3–8 秒静止段 [PASS]」
 
 ## 你的输出
 

@@ -96,9 +96,9 @@ def main():
     check("路线 A 主技能 knowledge-explainer-skill", "knowledge-explainer-skill" in r["skills"])
     check("仍必须过 QA", "video-qa-frameproof" in r["skills"])
 
-    print("S4 定制 Remotion 视频 → custom-video / publish 全链")
+    print("S4 定制 Remotion 视频 → custom-video / video 含复盘")
     r = route("custom-video")
-    check("target=publish 终止 publish", r["target"] == "publish" and registry.terminal_stage("publish") == "publish")
+    check("未要求发布时到视频验收与复盘", r["target"] == "video" and "retrospective" in registry.target_stages(r["target"]))
     check("含 design-intake/prompt-forge/retrospective",
           {"design-intake", "prompt-forge", "video-retrospective"} <= set(r["skills"]))
 
@@ -207,6 +207,7 @@ def main():
                     "| 解释力 | 9 | a |\n| 视觉表现 | 9 | b |\n| 音画同步 | 9 | c |\n"
                     "| 技术卫生 | 9 | d |\n| 内容密度 | 9 | e |\n| 节奏 | 8 | f |\n",
                     "6-review/lessons.md": "# L\n- [x] 规则写回 prompt-forge 禁止清单 —— 来源\n",
+                    "5-video-final/qa_report.json": '{"issues": []}',
                     "5-video-final/cover.png": "cover"})
     write_passing_receipts(ctx)
     ctx.rs.stage("qa")["status"] = "passed"

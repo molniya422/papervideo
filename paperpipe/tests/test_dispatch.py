@@ -57,8 +57,10 @@ def pass_role(ctx, stage, role, payloads=None):
         if not os.path.exists(fp) or content:
             atomic_write_text(fp, content if isinstance(content, str) else
                               json.dumps(content, ensure_ascii=False))
-    handoff.submit_response(ctx, hid, {"verdict": "pass"}, ops)
-    handoff.verify(ctx, hid)
+    handoff.submit_response(ctx, hid, {"verdict": "pass", "note": f"已核对 {role} 的产出"}, ops)
+    ok, problems, _ = handoff.verify(ctx, hid)
+    if not ok:
+        raise AssertionError(f"{hid}: {problems}")
     return hid
 
 def main():

@@ -34,7 +34,6 @@ import pathlib as _pl
 def _fake_snap(hf_dir, at, out_png, timeout=240):
     os.makedirs(os.path.dirname(out_png), exist_ok=True)
     _pl.Path(out_png).write_bytes(b"\x89PNG\r\n\x1a\nfake")
-P._snap_one = _fake_snap
 
 FF = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                   "tools", "node_modules", "@ffmpeg-installer", "win32-x64", "ffmpeg.exe")
@@ -64,6 +63,7 @@ def make_ctx(tmp, name="run"):
     return ctx
 
 def main():
+    P._snap_one = _fake_snap
     tmp = tempfile.mkdtemp(prefix="paperpipe-pen-")
     try:
         print("X1 空壳 narration.json")

@@ -21,9 +21,9 @@ import argparse, json, os, re, shutil, sys
 from . import registry
 from .adapters import ADAPTERS, RuntimeCtx, VERSION
 from .config import load_config
-from .runner import run_all, retry_stage, refuse_legacy, topo_sort, check_prerequisites
-from .state import RunState
-from .util import atomic_write_text, atomic_append_jsonl, env_summary, utcnow
+from .runner import run_all, retry_stage, refuse_legacy, topo_sort, verify_previous, run_lock
+from .state import RunState, LOCK_FILE, STATE_FILE
+from .util import atomic_write_text, atomic_append_jsonl, env_summary, utcnow, normalize_source
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUTPUTS = os.path.join(ROOT, "output")
@@ -47,7 +47,7 @@ def _resolve_run_dir(run_dir_arg: str | None) -> str:
 
 def _latest_run() -> str | None:
     ds = _run_dirs()
-    return ds[-1] if ds else None
+    return max(ds, key=lambda d: os.stat(os.path.join(d, STATE_FILE)).st_mtime_ns, default=None)
 
 def _run_dirs() -> list[str]:
     if not os.path.isdir(OUTPUTS):
@@ -60,10 +60,21 @@ def _ctx(run_dir: str, cfg_over: dict | None = None) -> RuntimeCtx:
     if rs.data is None:
         sys.exit(f"不是 paperpipe 运行目录（缺 pipeline-state.json）: {run_dir}")
     cfg = load_config(ROOT, run_dir, cfg_over)
+    cfg["target"] = rs.data["target"]
     return RuntimeCtx(ROOT, run_dir, cfg, rs)
 
 def cmd_init(args):
     run_dir = _safe_run_dir(args.run_id)
+    source = normalize_source(args.source)
+    if os.path.isdir(source) and os.path.splitdrive(source)[0].lower() == os.path.splitdrive(run_dir)[0].lower():
+        if os.path.commonpath([os.path.realpath(source), run_dir]) in (os.path.realpath(source), run_dir):
+            sys.exit("源目录和运行目录不能互相包含，请指定独立论文目录")
+    if os.path.exists(os.path.join(run_dir, LOCK_FILE)):
+        sys.exit("运行目录已有锁，请先确认当前任务状态")
+    if os.path.isfile(source) and os.path.realpath(source).startswith(run_dir + os.sep):
+        sys.exit("请将输入文件保存在运行目录之外")
+    if os.path.normcase(run_dir) != os.path.normcase(os.path.join(os.path.realpath(OUTPUTS), args.run_id)):
+        sys.exit("拒绝通过链接重建其他运行目录")
     if os.path.exists(os.path.join(run_dir, "pipeline-state.json")):
         if not args.force:
             sys.exit(f"run 已存在: {run_dir}（--force = 清空重建，旧产物将删除）")
@@ -72,13 +83,22 @@ def cmd_init(args):
     os.makedirs(run_dir, exist_ok=True)
     cfg = load_config(ROOT, run_dir, {"target": args.target})
     title = args.title or None
-    rs = RunState.create(run_dir, args.run_id, args.source, args.target, cfg, title)
+    rs = RunState.create(run_dir, args.run_id, source, args.target, cfg, title)
+    if not os.path.exists(os.path.join(run_dir, "paperpipe.yaml")):
+        _write_config(run_dir, args.target, cfg)
+    atomic_append_jsonl(os.path.join(run_dir, "run.log.jsonl"),
+                        {"ts": utcnow(), "level": "info", "stage": "init", "event": "created",
+                         "env": env_summary(ROOT), "run_id": args.run_id, "source": source,
+                         "executor": f"paperpipe/{VERSION}"})
+    print(json.dumps(rs.summary(), ensure_ascii=False, indent=2))
+
+def _write_config(run_dir, target, cfg):
     atomic_write_text(os.path.join(run_dir, "paperpipe.yaml"),
-                      f"# paperpipe 运行级配置（覆盖全局默认）\ntarget: {args.target}\nmode: {cfg['mode']}\n"
+                      f"# paperpipe 运行级配置（覆盖全局默认）\ntarget: {target}\nmode: {cfg['mode']}\n"
                       "render:\n"
                       "  composition: \"\"          # Remotion 合成 ID（如 MechLong）\n"
                       "  script: \"\"               # TTS/时间轴构建脚本路径（相对工作区根）\n"
-                      "  sources: []              # 参与指纹的合成源码 glob（相对工作区根；空=拒绝渲染）\n"
+                      "  sources: []              # 参与指纹的合成源码 glob（默认 run 相对，root: 前缀为工作区根；空=拒绝渲染）\n"
                       "  studio: remotion-studio\n"
                       "  # —— hyperframes 路线（/paper-video 默认）改用以下配置：\n"
                       "  # mode: hyperframes\n"
@@ -90,68 +110,77 @@ def cmd_init(args):
                       "  enabled: false\n"
                       "  dry_run: true\n"
                       "  command: []              # 真实上传命令（未配置时 --confirm 只置 upload_ready）\n")
-    atomic_append_jsonl(os.path.join(run_dir, "run.log.jsonl"),
-                        {"ts": utcnow(), "level": "info", "stage": "init", "event": "created",
-                         "env": env_summary(ROOT), "run_id": args.run_id, "source": args.source,
-                         "executor": f"paperpipe/{VERSION}"})
-    print(json.dumps(rs.summary(), ensure_ascii=False, indent=2))
 
 def cmd_run(args):
     run_dir = _resolve_run_dir(args.run_dir)
     ctx = _ctx(run_dir, {"mode": "auto"} if args.auto else None)
     refuse_legacy(ctx.rs, "run")
-    if args.target:
-        if args.target not in registry.targets():
-            sys.exit(f"未知 target: {args.target}（可选: {', '.join(registry.targets())}）")
-        ctx.rs.data["target"] = args.target
-        ctx.rs.save()
-    only = topo_sort(args.stage.split(",")) if args.stage else None
+    only = topo_sort([v.strip() for v in args.stage.split(",")]) if args.stage else None
+    if args.target and args.target != ctx.rs.data["target"]:
+        old = ctx.rs.data["target"]
+        ctx.rs.data["target"] = ctx.cfg["target"] = args.target
+        for name in set(registry.target_stages(args.target)) - set(registry.target_stages(old)):
+            ctx.rs.stage(name).update(status="pending", attempts=0, error=None, cached=False, input_hash=None)
+        ctx.rs.record_audit("target_changed", {"old": old, "target": args.target})
     if only:
-        for s in only:  # 单跑/子集同样过前置门禁
-            check_prerequisites(ctx, s)
-    results = run_all(ctx, only=only)
+        verify_previous(ctx, only)
+    _print_results(run_all(ctx, only=only))
+
+def _print_results(results):
     print(json.dumps(results, ensure_ascii=False, indent=2))
+    if any(v.startswith("failed_") or v == "skipped_by_prerequisite" for v in results.values()):
+        sys.exit(1)
 
 def cmd_resume(args):
-    run_dir = _resolve_run_dir(args.run_dir)
-    ctx = _ctx(run_dir)
+    ctx = _ctx(_resolve_run_dir(args.run_dir))
     refuse_legacy(ctx.rs, "resume")
-    from .runner import fingerprint
-    reset = []
-    for name in ADAPTERS:
-        st = ctx.rs.stage(name)
-        if st["status"] == "not_applicable":
-            continue
-        fp = fingerprint(ctx, name)
-        if st["status"] == "passed" and st["input_hash"] == fp:
-            continue
-        if st["input_hash"] is not None and st["input_hash"] != fp and \
-                st["status"] not in ("failed_retryable", "failed_permanent"):
-            st["status"] = "pending"; st["attempts"] = 0; st["error"] = None
-            reset.append(name)
-        elif st["status"] == "pending":
-            st["attempts"] = 0
-            reset.append(name)
-    ctx.rs.save()
-    if reset:
-        print("指纹变化，重跑范围:", ", ".join(reset))
-    results = run_all(ctx)
-    print(json.dumps(results, ensure_ascii=False, indent=2))
+    # 由 runner 按拓扑序一次计算指纹，停在首个卡点。避免预扫全片且遗漏上游变化。
+    _print_results(run_all(ctx))
 
 def cmd_retry(args):
     run_dir = _resolve_run_dir(args.run_dir)
     ctx = _ctx(run_dir)
     refuse_legacy(ctx.rs, "retry")
-    results = {args.stage: retry_stage(ctx, args.stage)}
-    print(json.dumps(results, ensure_ascii=False, indent=2))
+    verify_previous(ctx, [args.stage])
+    _print_results({args.stage: retry_stage(ctx, args.stage)})
+
+def _next_action(ctx):
+    if ctx.rs.is_legacy:
+        return None
+    for name in registry.target_stages(ctx.rs.data["target"]):
+        st = ctx.rs.stage(name)
+        status = st["status"]
+        if status == "passed":
+            continue
+        cmd = "resume"
+        if status.startswith("failed_"):
+            cmd = f"retry {name}"
+        elif status == "waiting_for_agent" and registry.stage_contract(name).get("handoff_plan"):
+            from .dispatch import report
+            if not report(ctx, name)["all_passed"]:
+                cmd = f"agents --stage {name}"
+        elif status == "waiting_for_human":
+            cmd = {"render": "preview", "retrospective": "review", "publish": "publish --dry-run"}.get(name, cmd)
+        elif status == "running":
+            cmd = "status"
+        action = {"stage": name, "status": status, "reason": (st.get("error") or {}).get("message"),
+                  "command": f'python -m paperpipe {cmd} --run-dir "{ctx.run_dir}"'}
+        if status in ("waiting_for_agent", "waiting_for_human"):
+            from . import receipts
+            action["evidence_needed"] = receipts.verify_stage(
+                ctx, name, before_upload=name == "publish" and not ctx.rs.data["publish"].get("uploaded"))
+        return action
+    return None
 
 def cmd_status(args):
     run_dir = _resolve_run_dir(args.run_dir)
-    s = _ctx(run_dir).rs.summary()
+    ctx = _ctx(run_dir)
+    s = ctx.rs.summary()
+    s["next"] = _next_action(ctx)
     if args.json:
         print(json.dumps(s, ensure_ascii=False, indent=2))
         return
-    legacy = " [LEGACY——变更命令已拒绝，见 docs/baseline §4]" if s["legacy"] else ""
+    legacy = " [LEGACY 只读]" if s["legacy"] else ""
     print("\n".join(f"{k:<14} {v['status']:<20} attempts={v['attempts']}"
                     f"{' [人审门]' if v['human_gate'] else ''}"
                     f"{' WARN:' + str(v['warnings']) if v['warnings'] else ''}"
@@ -160,6 +189,9 @@ def cmd_status(args):
           + f"\nrun_id={s['run_id']} target={s['target']} schema={s['schema']}{legacy} "
             f"review_confirmed={s['review']['confirmed']} "
             f"publish={ {k: s['publish'][k] for k in ('upload_ready','uploading','uploaded')} }")
+
+    if s["next"]:
+        print(f"下一步 [{s['next']['stage']}] {s['next']['command']}")
 
 def _skills_dir() -> str:
     """技能目录：工作区布局 .zcode/skills 优先；工作区包安装布局 skills/ 兜底。"""
@@ -179,8 +211,9 @@ def cmd_validate(args):
     if target in ("video", "publish"):
         for k in ("ffmpeg", "ffprobe"):
             (ok if env[k] != "MISSING" else bad).append(f"{k}={env[k]}")
-    for k in ("node", "uv"):
-        (ok if env[k] != "MISSING" else bad).append(f"{k}={env[k]}")
+    if target != "md":
+        for k in ("node", "uv"):
+            (ok if env[k] != "MISSING" else bad).append(f"{k}={env[k]}")
     # 注册表自检（含与本地技能目录双向差集）
     reg_problems = registry.validate_registry(ROOT)
     ok.append(f"registry=stages:{len(registry.stage_names())} skills:{len(registry.skill_ids())} "
@@ -194,12 +227,6 @@ def cmd_validate(args):
     # target 终止阶段与路线组件
     ok.append(f"target={target} terminal={registry.terminal_stage(target)} "
               f"stages={','.join(registry.target_stages(target))}")
-    route_skills = {"video": ["remotion-video", "motion-lab", "wise-motion", "paper-video-cover"],
-                    "md": ["visual-explainer", "flowchart"],
-                    "slides": ["paper-to-beamer", "paper-slides-to-video"]}
-    for s in route_skills.get(target, []):
-        p = os.path.join(skills_dir, s, "SKILL.md")
-        (ok if os.path.isfile(p) else bad).append(f"skill:{s}={'OK' if os.path.isfile(p) else 'MISSING'}")
     if target in ("video", "publish"):
         studio = os.path.join(ROOT, "remotion-studio", "package.json")
         (ok if os.path.isfile(studio) else bad).append(f"remotion-studio={'OK' if os.path.isfile(studio) else 'MISSING'}")
@@ -209,10 +236,13 @@ def cmd_validate(args):
                 if rs.is_legacy:
                     ok.append(f"run:{rs.data['run_id']}=LEGACY({rs.data.get('schema')})")
                     continue
-                if rs.data and rs.data.get("target") == "video" and \
+                if rs.data and rs.data.get("target") in ("video", "publish") and \
                         os.path.isfile(os.path.join(d, "4-video", "narration.json")):
-                    comp = (rs.data.get("config", {}).get("render") or {}).get("composition")
-                    if not comp:
+                    render = load_config(ROOT, d).get("render", {})
+                    if render.get("mode") == "hyperframes" or render.get("command"):
+                        if not render.get("command") or not render.get("sources"):
+                            bad.append(f"run:{rs.data['run_id']} 未配置 render.command / sources")
+                    elif not render.get("composition"):
                         bad.append(f"run:{rs.data['run_id']} 未配置 render.composition")
     print("OK:\n  " + "\n  ".join(ok))
     if bad:
@@ -231,6 +261,7 @@ def cmd_review(args):
               "  4) video-retrospective 技能 receipt 存在\n"
               "  5) 事实确认（数字/结论 vs 论文）与听审（人工责任）")
         sys.exit(2)
+    verify_previous(ctx, ["retrospective"])
     from .adapters import validate_review
     ok, problems, hashes = validate_review(ctx, compare_saved=False)   # 重新确认=重建基线
     if not ok:
@@ -247,12 +278,14 @@ def cmd_publish(args):
     run_dir = _resolve_run_dir(args.run_dir)
     ctx = _ctx(run_dir)
     refuse_legacy(ctx.rs, "publish")
+    if args.confirm and not ctx.rs.data["review"].get("confirmed"):
+        sys.exit("真实上传被门禁拦下：review 未确认（先 paperpipe review --confirm）")
+    if ctx.rs.data["target"] != "publish":
+        sys.exit("当前目标不含发布，请明确需要发布后先运行 run --target publish")
+    verify_previous(ctx, ["publish"])
     if args.confirm:
         if ctx.rs.data["run_id"] != args.confirm:
             sys.exit(f"run_id 不匹配: 期望 {ctx.rs.data['run_id']}")
-        # 双门 1：人审必须已确认
-        if not ctx.rs.data["review"].get("confirmed"):
-            sys.exit("真实上传被门禁拦下：review 未确认（先 paperpipe review --confirm）")
         # 双门 2：哈希有效期（确认后产物变更 → 失效）
         from .adapters import validate_review, _find_cover
         ok, problems, _ = validate_review(ctx)
@@ -261,22 +294,22 @@ def cmd_publish(args):
             for p in problems:
                 print("  -", p)
             sys.exit(1)
-        saved = ctx.rs.data["review"].get("hashes") or {}
-        _, _, now_hashes = validate_review(ctx)
-        for k, h in now_hashes.items():
-            if saved.get(k) and saved[k] != h:
-                sys.exit(f"确认后产物已变更（{k}），旧审核失效；重新 review --confirm")
         if not _find_cover(ctx):
             sys.exit("真实上传被门禁拦下：封面缺失（先跑 paper-video-cover 产出 5-video-final/cover.*）")
+        ctx.publish_confirmed = True
         ctx.rs.data["publish"].update({"enabled": True, "dry_run": False, "confirmed_run_id": args.confirm})
         ctx.rs.save()
     ctx.rs.data["publish"]["dry_run"] = not bool(args.confirm)
     ctx.rs.save()
-    results = retry_stage(ctx, "publish") if ctx.rs.stage("publish")["status"] in (
-        "failed_retryable", "failed_permanent") else run_all(ctx, only=["publish"])
+    results = retry_stage(ctx, "publish") if args.confirm else run_all(ctx, only=["publish"])["publish"]
     print(json.dumps({"stage": "publish", "status": results}, ensure_ascii=False, indent=2))
     pub = ctx.rs.data["publish"]
     print(f"状态: upload_ready={pub['upload_ready']} uploading={pub['uploading']} uploaded={pub['uploaded']}")
+
+    if results.startswith("failed_") or results == "skipped_by_prerequisite":
+        sys.exit(1)
+    if args.confirm and results != "passed":
+        sys.exit(2)
 
 def cmd_decide(args):
     """登记路由决策：未触发/未选中的条件技能必须留 skipped+理由（route-decision），
@@ -292,9 +325,12 @@ def cmd_decide(args):
     entries = [e for e in registry.conditional_skills(args.stage) if e["skill"] == args.skill]
     if not entries:
         sys.exit(f"{args.skill} 不是 {args.stage} 阶段的条件技能（见 contracts.yaml）")
-    if entries[0].get("hard"):
+    # 同一技能可有不同分支，例如可选的写实镜头与必须烘焙的物理模拟。
+    active = [e for e in entries if RC.evaluate_trigger(ctx, e.get("trigger_when"))]
+    hard = next((e for e in (active or entries) if e.get("hard")), None)
+    if hard and args.decision == "skipped":
         sys.exit(f"{args.skill} 是硬触发技能（contracts hard:true）——不可 route-decision 豁免，"
-                 f"必须真实产出并写 receipt: {entries[0].get('required_output')}")
+                 f"必须真实产出并写 receipt: {hard.get('required_output')}")
     RC.record_route_decision(ctx, args.stage, args.skill, args.decision, args.reason,
                              decided_by=args.by or "director")
     print(json.dumps({"stage": args.stage, "skill": args.skill, "decision": args.decision,
@@ -312,14 +348,17 @@ def cmd_receipt(args):
         sys.exit(f"skill 未注册: {args.skill}（见 paperpipe/registry/skills.yaml）")
     if args.stage not in registry.stage_names():
         sys.exit(f"未知阶段: {args.stage}（可选: {', '.join(registry.stage_names())}）")
-    if not any(e["skill"] == args.skill for e in registry.conditional_skills(args.stage)):
+    entries = [e for e in registry.conditional_skills(args.stage) if e["skill"] == args.skill]
+    if not entries:
         sys.exit(f"{args.skill} 不是 {args.stage} 阶段的条件技能（见 contracts.yaml）——"
                  f"凭据挂在声明了它的阶段上")
     outs = [p.strip().replace("\\", "/") for p in (args.output or "").split(",") if p.strip()]
     if not outs:
         sys.exit("receipt 需要至少一个 --output 产物路径（运行目录相对）——无产物的凭据不构成证据")
+    inputs = sorted({p for e in entries for p in e.get("receipt_inputs", [])})
     rel = RC.write_skill_receipt(ctx, args.stage, args.skill, args.trigger or "manual_cli",
                                  outs, evidence=list(args.evidence or []),
+                                 input_paths=inputs,
                                  agent_id=args.by or "orchestrator", note=args.note or "")
     print(json.dumps({"receipt": rel, "stage": args.stage, "skill": args.skill,
                       "outputs": outs}, ensure_ascii=False, indent=2))
@@ -329,7 +368,7 @@ def cmd_agents(args):
     from . import dispatch
     run_dir = _resolve_run_dir(args.run_dir)
     ctx = _ctx(run_dir)
-    stages = [args.stage] if args.stage else [s for s in registry.stage_names()
+    stages = [args.stage] if args.stage else [s for s in registry.target_stages(ctx.rs.data["target"])
                                               if registry.stage_contract(s).get("handoff_plan")]
     reps = [dispatch.report(ctx, s) for s in stages]
     if args.json:
@@ -366,12 +405,13 @@ def cmd_handoff(args):
         sys.exit("show/finish 需要 <handoff_id>（用 `paperpipe handoff list` 查）")
     try:
         H.get_state(ctx, hid)
-    except (FileNotFoundError, json.JSONDecodeError, KeyError):
+    except (OSError, ValueError, KeyError):
         sys.exit(f"handoff 不存在: {hid}（先 python -m paperpipe run --stage <stage> 生成信封）")
     if args.action == "show":
-        d = ctx.out("handoffs", hid)
-        print(json.dumps(json.load(open(os.path.join(d, "request.json"), encoding="utf-8")),
-                         ensure_ascii=False, indent=2))
+        try:
+            print(json.dumps(H.show(ctx, hid), ensure_ascii=False, indent=2))
+        except (OSError, KeyError, ValueError) as e:
+            sys.exit(f"show 失败: {e}")
         return
     # finish：start → submit_response → verify 一条命令闭环
     if not args.response_file and not (args.note or "").strip():
@@ -381,18 +421,20 @@ def cmd_handoff(args):
     if not outs:
         sys.exit("finish 需要 --output p1,p2,...（相对 run 目录的产出路径）")
     if args.response_file:
-        raw = sys.stdin.read() if args.response_file == "-" else open(
-            args.response_file, encoding="utf-8").read()
         try:
-            response = json.loads(raw)
-        except json.JSONDecodeError as e:
-            sys.exit(f"--response-file 不是合法 JSON: {e}")
+            if args.response_file == "-":
+                response = json.load(sys.stdin)
+            else:
+                with open(args.response_file, encoding="utf-8-sig") as f:
+                    response = json.load(f)
+        except (OSError, ValueError) as e:
+            sys.exit(f"--response-file 读取失败: {e}")
     else:
         response = {"verdict": "pass", "note": args.note or ""}
-    H.start(ctx, hid)
     try:
+        H.start(ctx, hid)
         H.submit_response(ctx, hid, response, outs)
-    except FileNotFoundError as e:
+    except (OSError, ValueError) as e:
         sys.exit(f"finish 失败: {e}")
     ok, problems, verified = H.verify(ctx, hid)
     print(json.dumps({"handoff_id": hid, "state": H.get_state(ctx, hid),
@@ -469,18 +511,22 @@ def cmd_revise(args):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="paperpipe", description=f"paperpipe {VERSION} — 论文讲解流水线执行器（v2：registry/8 态/receipt/handoff）")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("init"); p.add_argument("source"); p.add_argument("--target", default="video")
+    p = sub.add_parser("init"); p.add_argument("source"); p.add_argument("--target", default="video", choices=registry.targets())
     p.add_argument("--run-id", required=True); p.add_argument("--title")
     p.add_argument("--force", action="store_true", help="清空重建（旧产物删除）")
     p.set_defaults(fn=cmd_init)
     p = sub.add_parser("run"); p.add_argument("--auto", action="store_true")
-    p.add_argument("--target"); p.add_argument("--stage"); p.add_argument("--run-dir"); p.set_defaults(fn=cmd_run)
+    p.add_argument("--target", choices=registry.targets()); p.add_argument("--stage"); p.add_argument("--run-dir"); p.set_defaults(fn=cmd_run)
     p = sub.add_parser("resume"); p.add_argument("--run-dir"); p.set_defaults(fn=cmd_resume)
     p = sub.add_parser("retry"); p.add_argument("stage"); p.add_argument("--run-dir"); p.set_defaults(fn=cmd_retry)
     p = sub.add_parser("status"); p.add_argument("--json", action="store_true"); p.add_argument("--run-dir"); p.set_defaults(fn=cmd_status)
     p = sub.add_parser("validate"); p.add_argument("--target", default="video"); p.set_defaults(fn=cmd_validate)
     p = sub.add_parser("review"); p.add_argument("--confirm", action="store_true"); p.add_argument("--by"); p.add_argument("--run-dir"); p.set_defaults(fn=cmd_review)
-    p = sub.add_parser("publish"); p.add_argument("--dry-run", action="store_true"); p.add_argument("--confirm"); p.add_argument("--run-dir"); p.set_defaults(fn=cmd_publish)
+    p = sub.add_parser("publish")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--confirm", metavar="RUN_ID")
+    p.add_argument("--run-dir"); p.set_defaults(fn=cmd_publish)
     p = sub.add_parser("decide"); p.add_argument("stage"); p.add_argument("skill")
     p.add_argument("--decision", choices=["chosen", "skipped"], default="skipped")
     p.add_argument("--reason", required=True); p.add_argument("--by")
@@ -490,7 +536,7 @@ def main(argv=None):
     p.add_argument("--trigger"); p.add_argument("--evidence", action="append")
     p.add_argument("--note"); p.add_argument("--by")
     p.add_argument("--run-dir"); p.set_defaults(fn=cmd_receipt)
-    p = sub.add_parser("agents"); p.add_argument("--stage"); p.add_argument("--json", action="store_true"); p.add_argument("--run-dir"); p.set_defaults(fn=cmd_agents)
+    p = sub.add_parser("agents"); p.add_argument("--stage", choices=registry.stage_names()); p.add_argument("--json", action="store_true"); p.add_argument("--run-dir"); p.set_defaults(fn=cmd_agents)
     p = sub.add_parser("handoff"); p.add_argument("action", choices=["list", "show", "finish"])
     p.add_argument("handoff_id", nargs="?"); p.add_argument("--output")
     p.add_argument("--response-file", help="finish: 结构化回传 JSON（- = stdin）")
@@ -509,7 +555,21 @@ def main(argv=None):
     p.add_argument("--status"); p.add_argument("--note")
     p.add_argument("--run-dir"); p.set_defaults(fn=cmd_revise)
     args = ap.parse_args(argv)
-    args.fn(args)
+    try:
+        if (args.cmd in ("init", "validate", "status", "agents")
+                or (args.cmd in ("revise", "handoff") and args.action == "list")):
+            return args.fn(args)
+        args.run_dir = _resolve_run_dir(args.run_dir)
+        if not os.path.isfile(os.path.join(args.run_dir, STATE_FILE)):
+            sys.exit(f"缺少 {STATE_FILE}: {args.run_dir}")
+        if args.cmd == "preview" and args.serve is not None:
+            refuse_legacy(RunState(args.run_dir), args.cmd)
+            return args.fn(args)
+        with run_lock(args.run_dir):
+            refuse_legacy(RunState(args.run_dir), args.cmd)
+            return args.fn(args)
+    except (ValueError, KeyError, FileNotFoundError) as exc:
+        sys.exit(f"{args.cmd} 失败: {exc}")
 
 if __name__ == "__main__":
     main()

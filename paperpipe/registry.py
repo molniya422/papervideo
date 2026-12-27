@@ -7,7 +7,7 @@ YAML 解析为自研子集（零第三方依赖）：支持嵌套映射、`- ` �
 行内列表 `[a, b]`、引号、# 注释。缩进必须用空格。
 """
 from __future__ import annotations
-import functools, os, re
+import functools, json, os, re
 
 REG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "registry")
 
@@ -24,7 +24,13 @@ def _scalar(v: str):
             k, _, val = part.partition(":")
             out[k.strip()] = _scalar(val)
         return out
-    if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
+    if v.startswith('"') and v.endswith('"'):
+        # 设计器使用 JSON 字符串转义，旧配置可能含未转义的 Windows 路径。
+        try:
+            return json.loads(v)
+        except json.JSONDecodeError:
+            return v[1:-1]
+    if v.startswith("'") and v.endswith("'"):
         return v[1:-1]
     if v.lower() in ("true", "false"):
         return v.lower() == "true"
@@ -38,10 +44,15 @@ def _scalar(v: str):
 
 def _split_inline(s: str) -> list:
     out, buf, q = [], "", None
+    escaped = False
     for ch in s:
         if q:
             buf += ch
-            if ch == q:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and q == '"':
+                escaped = True
+            elif ch == q:
                 q = None
         elif ch in "\"'":
             q = ch; buf += ch
@@ -55,14 +66,19 @@ def _split_inline(s: str) -> list:
 
 def _strip_comment(line: str) -> str:
     out, q = "", None
+    escaped = False
     for ch in line:
         if q:
             out += ch
-            if ch == q:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and q == '"':
+                escaped = True
+            elif ch == q:
                 q = None
         elif ch in "\"'":
             q = ch; out += ch
-        elif ch == "#":
+        elif ch == "#" and (not out or out[-1].isspace()):
             break
         else:
             out += ch
@@ -136,8 +152,19 @@ def parse_yaml(text: str):
         if not line.strip():
             continue
         indent = len(line) - len(line.lstrip(" "))
+        # 未加引号的多行标量（注册表中的 task / forbidden / route_hints）。
+        # 保留后续文本，避免把缩进的续行误读成另一条空映射。
+        if lines and indent > lines[-1][0] and not line.lstrip().startswith("- "):
+            prev_indent, prev = lines[-1]
+            key, sep, value = prev.partition(":")
+            key_indent = prev_indent + (2 if key.startswith("- ") else 0)
+            if sep and value.strip() and indent > key_indent:
+                lines[-1] = (prev_indent, prev + " " + line.strip())
+                continue
         lines.append((indent, line.strip()))
-    obj, _ = _parse_block(lines, 0, 0)
+    obj, end = _parse_block(lines, 0, 0)
+    if end != len(lines):
+        raise ValueError(f"YAML 缩进或结构错误: {lines[end][1][:70]}")
     return obj
 
 # ────────────────────────── 加载与查询 ──────────────────────────
@@ -230,6 +257,14 @@ def validate_registry(root: str | None = None) -> list:
     target 终止阶段在集合内；root 给定时额外做 skills.yaml ↔ 本地技能目录双向差集。"""
     problems = []
     stages = set(stage_names())
+    from .dispatch import topo_order
+    for agent in agents():
+        for sid in agent.get("skills", []):
+            if not is_skill(sid):
+                problems.append(f"agent {agent['id']}: 未注册技能 {sid}")
+        prompt = agent.get("system_prompt")
+        if prompt and not os.path.isfile(os.path.join(os.path.dirname(REG_DIR), prompt)):
+            problems.append(f"agent {agent['id']}: 缺提示词 {prompt}")
     for t, spec in targets().items():
         if spec["terminal"] not in spec["stages"]:
             problems.append(f"target {t}: 终止阶段 {spec['terminal']} 不在阶段集合内")
@@ -258,18 +293,30 @@ def validate_registry(root: str | None = None) -> list:
                 problems.append(f"stage {name}: 条件技能 {e['skill']} {ve}")
             if e.get("hard") and e.get("optional"):
                 problems.append(f"stage {name}: 条件技能 {e['skill']} hard 与 optional 互斥")
+            for field in ("receipt_inputs", "receipt_outputs"):
+                paths = e.get(field, [])
+                if not isinstance(paths, list) or not all(isinstance(p, str) and p.strip() for p in paths):
+                    problems.append(f"stage {name}: 条件技能 {e['skill']} 的 {field} 须为文件路径列表")
         for a in c.get("subagents", []) or []:
             if a not in agent_roles():
                 problems.append(f"stage {name}: 子智能体 {a} 未注册")
-        for i, h in enumerate(c.get("handoff_plan", []) or []):
+        plan = c.get("handoff_plan") or []
+        if len({h.get("role") for h in plan}) != len(plan):
+            problems.append(f"stage {name}: handoff_plan 角色重复")
+        for i, h in enumerate(plan):
             if h.get("role") not in agent_roles():
                 problems.append(f"stage {name}: handoff_plan[{i}] 角色 {h.get('role')} 未注册进 agents.yaml")
             if not h.get("task") or not h.get("output_paths"):
                 problems.append(f"stage {name}: handoff_plan[{i}] ({h.get('role')}) 缺 task/output_paths")
-            # 循环依赖由 dispatch.topo_order 在派发时检测（ValueError）
+        try:
+            topo_order(name)
+        except (ValueError, KeyError) as exc:
+            problems.append(f"stage {name}: {exc}")
     for r in routes():
         if r["target"] not in targets():
             problems.append(f"route {r['id']}: 未知 target {r['target']}")
+        elif r.get("terminal") != terminal_stage(r["target"]):
+            problems.append(f"route {r['id']}: terminal 与 target 不一致")
         for sid in r.get("skills", []) or []:
             if not is_skill(sid):
                 problems.append(f"route {r['id']}: 技能 {sid} 未注册")
@@ -277,8 +324,15 @@ def validate_registry(root: str | None = None) -> list:
         cand1 = os.path.join(root, ".zcode", "skills")
         cand2 = os.path.join(root, "skills")   # 工作区包安装布局
         skills_dir = cand1 if os.path.isdir(cand1) else cand2
-        local = set(os.listdir(skills_dir)) if os.path.isdir(skills_dir) else set()
+        local = {e.name for e in os.scandir(skills_dir) if e.is_dir()} if os.path.isdir(skills_dir) else set()
         reg = skill_ids()
+        manifest = os.path.join(root, "pack", "paper-explain-skills-pack.json")
+        if os.path.isfile(manifest):
+            with open(manifest, encoding="utf-8-sig") as f:
+                meta = json.load(f)
+            dirs = meta["install"]["skillDirs"]
+            if set(dirs) != reg or meta.get("count") != len(dirs) or len(dirs) != len(reg):
+                problems.append(f"技能包与注册表不一致: {sorted(set(dirs) ^ reg)}，请核对 count 和重复项")
         for miss in sorted(local - reg):
             problems.append(f"本地技能未注册进 skills.yaml: {miss}")
         for extra in sorted(reg - local):

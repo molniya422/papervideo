@@ -14,6 +14,7 @@ from paperpipe import preview as P
 from paperpipe.adapters import RenderAdapter, RuntimeCtx
 from paperpipe.config import DEFAULTS
 from paperpipe.state import RunState
+from paperpipe.tests.test_preview_images import fake_snap
 from paperpipe.util import atomic_write_text
 
 PASS, FAIL = 0, 0
@@ -38,6 +39,11 @@ def make_ctx(tmp, name="run"):
     for n in (0, 1):
         atomic_write_text(os.path.join(rd, "4-video", "hf", "compositions", f"ch{n:02d}.html"),
                           f"<html>ch{n}</html>")
+    atomic_write_text(os.path.join(rd, "4-video", "hf", "index.html"),
+                      '<div data-composition-id="ch00" data-composition-src="compositions/ch00.html" '
+                      'data-start="0" data-duration="4"></div>'
+                      '<div data-composition-id="ch01" data-composition-src="compositions/ch01.html" '
+                      'data-start="4" data-duration="6"></div>')
     ctx = RuntimeCtx(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                      rd, dict(DEFAULTS), rs)
     ctx.cfg["render"] = {"mode": "hyperframes", "cwd": "4-video/hf",
@@ -62,13 +68,14 @@ def main():
         check("list 按 status 过滤", len(P.revise_list(ctx, "open")) == 2)
 
         print("P2 预览包生成")
-        res = P.generate(ctx)
+        res = P.generate(ctx, snap_runner=fake_snap)
         d = ctx.out("4-video", "preview")
         for f in ("index.html", "storyboard.md", "narration.md", "revisions.json"):
             check(f"产物 {f}", os.path.exists(os.path.join(d, f)))
         html = open(os.path.join(d, "index.html"), encoding="utf-8").read()
         check("index 含两章入口", "ch00" in html and "ch01" in html)
-        check("index 的 iframe 相对路径指向 compositions", "../hf/compositions" in html)
+        check("两章均能审看三张快照", not res["problems"] and res["frames_rendered"] == 6
+              and all(f"frames/ch{n:02d}_f{k}.png" in html for n in (0, 1) for k in (1, 2, 3)))
         sb = open(os.path.join(d, "storyboard.md"), encoding="utf-8").read()
         check("分镜表含相机列与对象列", "相机cue" in sb and "3D对象" in sb)
 
@@ -90,7 +97,7 @@ def main():
         res = RenderAdapter().run(ctx2)
         check("未过审 → waiting_for_human", res.status == "waiting_for_human",
               f"got {res.status}: {(res.error.message if res.error else '')[:70]}")
-        P.generate(ctx2)
+        P.generate(ctx2, snap_runner=fake_snap)
         P.confirm(ctx2, by="导演")
         st = P.status(ctx2)
         check("过审后 status.confirmed", st["confirmed"] and st["open"] == 0, str(st))

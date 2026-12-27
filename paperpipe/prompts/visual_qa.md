@@ -6,7 +6,7 @@
 
 ## 你的输入
 
-1. `4-video/final.mp4` —— 成片（抽帧 + 分段观看）
+1. `5-video-final/final.mp4`（旧项目按交接清单兼容 `4-video/final.mp4`） —— 成片（抽帧 + 分段观看）
 2. `5-video-final/layout_audit.json` —— 布局审计（你看实际画面，不重复 DOM 检查）
 3. `3-figures/shot_plan.json` —— 镜头规划（每段"应该讲什么"）
 4. `0-brief/brief.md` —— 受众与验收问题清单

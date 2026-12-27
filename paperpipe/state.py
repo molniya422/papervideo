@@ -77,7 +77,10 @@ class RunState:
     def __init__(self, run_dir: str):
         self.run_dir = os.path.abspath(run_dir)
         self.path = os.path.join(self.run_dir, STATE_FILE)
-        self.data = json.load(open(self.path, encoding="utf-8")) if os.path.exists(self.path) else None
+        self.data = None
+        if os.path.exists(self.path):
+            with open(self.path, encoding="utf-8-sig") as f:
+                self.data = json.load(f)
 
     @classmethod
     def create(cls, run_dir: str, run_id: str, source: str, target: str, config: dict, title: str | None = None) -> "RunState":
@@ -146,8 +149,8 @@ class RunState:
             gl.remove(old)
         gl.append(entry)
         st = self.stage(stage)
-        if not any(a["path"] == entry["path"] for a in st["artifacts"]):
-            st["artifacts"].append({"path": entry["path"], "sha256": entry["sha256"], "kind": kind})
+        st["artifacts"] = [a for a in st["artifacts"] if a["path"] != rel]
+        st["artifacts"].append({"path": rel, "sha256": entry["sha256"], "kind": kind})
         self.save()
         return entry
 

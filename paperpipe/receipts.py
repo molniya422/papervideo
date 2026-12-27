@@ -15,9 +15,10 @@
 """
 from __future__ import annotations
 import json, os, re
+from pathlib import Path
 
 from . import registry
-from .util import atomic_write_json, utcnow, sha256_file
+from .util import atomic_write_json, utcnow, sha256_file, safe_rel_path
 
 RECEIPT_SCHEMA = "paperpipe-receipt/1"
 ROUTE_DECISIONS = os.path.join("receipts", "route-decisions.json")
@@ -41,12 +42,13 @@ def write_skill_receipt(ctx, stage: str, skill_id: str, trigger: str, output_pat
                         note: str | None = None) -> str:
     """写入技能调用凭据。agent/paperpipe-auto 在真实调用（或按技能政策自动生成默认假设）后调用。
     产物路径必须为运行目录相对（绝对/越界在写凭据前即拒——Round 7 加固）。"""
-    from .util import safe_rel_path
     if not registry.is_skill(skill_id):
         raise ValueError(f"skill_id 未注册: {skill_id}（见 paperpipe/registry/skills.yaml）")
     rels = [safe_rel_path(ctx.run_dir, p) for p in (output_paths or [])]
+    if not rels:
+        raise ValueError("技能凭据必须包含产物路径")
     input_paths = [safe_rel_path(ctx.run_dir, p) for p in (input_paths or [])]
-    missing = [p for p in rels if not os.path.exists(ctx.out(p))]
+    missing = [p for p in rels + input_paths if not os.path.isfile(ctx.out(p))]
     if missing:
         raise FileNotFoundError(f"receipt 必需产物不存在: {missing}")
     receipt = {
@@ -58,6 +60,7 @@ def write_skill_receipt(ctx, stage: str, skill_id: str, trigger: str, output_pat
         "trigger": trigger,
         "input_hashes": {p: sha256_file(ctx.out(p)) for p in input_paths if os.path.exists(ctx.out(p))},
         "output_paths": rels,
+        "output_hashes": {p: sha256_file(ctx.out(p)) for p in rels},
         "agent_id": agent_id or "orchestrator",
         "started_at": utcnow(),
         "finished_at": utcnow(),
@@ -105,12 +108,15 @@ def record_route_decision(ctx, stage: str, skill_id: str, decision: str, reason:
     """decision: chosen | skipped。条件技能未调用时必须有 skipped+理由。"""
     if decision not in ("chosen", "skipped"):
         raise ValueError(decision)
+    if not reason.strip():
+        raise ValueError("路由决策必须填写理由")
     if not registry.is_skill(skill_id):
         raise ValueError(f"skill_id 未注册: {skill_id}")
     p = _decisions_path(ctx)
     data = {"schema": "paperpipe-route-decisions/1", "decisions": []}
     if os.path.exists(p):
-        data = json.load(open(p, encoding="utf-8"))
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
     data["decisions"] = [d for d in data["decisions"]
                          if not (d["stage"] == stage and d["skill_id"] == skill_id)]
     data["decisions"].append({"stage": stage, "skill_id": skill_id, "decision": decision,
@@ -121,20 +127,45 @@ def route_decision(ctx, stage: str, skill_id: str) -> dict | None:
     p = _decisions_path(ctx)
     if not os.path.exists(p):
         return None
-    data = json.load(open(p, encoding="utf-8"))
+    with open(p, encoding="utf-8") as f:
+        data = json.load(f)
     return next((d for d in data.get("decisions", [])
                  if d["stage"] == stage and d["skill_id"] == skill_id), None)
 
-def skill_receipts(ctx, stage: str, skill_id: str) -> list:
+def _latest_receipts(ctx, stage: str) -> dict:
+    """每个技能按编号选最近一次，保留历史文件，重做后旧凭据不再阻塞。"""
     d = ctx.out("receipts", "skills")
     if not os.path.isdir(d):
+        return {}
+    pat = re.compile(rf"^{re.escape(stage)}-(.+)-(\d+)\.json$")
+    latest = {}
+    for fn in os.listdir(d):
+        m = pat.fullmatch(fn)
+        if m and int(m[2]) > latest.get(m[1], (-1,))[0]:
+            latest[m[1]] = (int(m[2]), fn)
+    return {sid: fn for sid, (_, fn) in latest.items()}
+
+def _read_skill(ctx, stage, sid, fn):
+    try:
+        with open(ctx.out("receipts", "skills", fn), encoding="utf-8") as f:
+            r = json.load(f)
+        if (not isinstance(r, dict) or r.get("schema") != RECEIPT_SCHEMA or r.get("kind") != "skill"
+                or r.get("stage") != stage or r.get("skill_id") != sid or not registry.is_skill(sid)
+                or not isinstance(r.get("output_paths"), list) or not r["output_paths"]
+                or not isinstance(r.get("input_hashes"), dict)
+                or not isinstance(r.get("output_hashes", {}), dict)):
+            raise ValueError("凭据结构或标识不匹配")
+        return r
+    except (OSError, ValueError) as exc:
+        return {"status": "invalid", "error": str(exc)}
+
+def skill_receipts(ctx, stage: str, skill_id: str) -> list:
+    """兼容列表接口，仅返回最近版本，损坏的凭据留给 verify_stage 报错。"""
+    fn = _latest_receipts(ctx, stage).get(skill_id)
+    if not fn:
         return []
-    pat = re.compile(rf"^{re.escape(stage)}-{re.escape(skill_id)}-(\d+)\.json$")
-    out = []
-    for fn in sorted(os.listdir(d)):
-        if pat.match(fn):
-            out.append(json.load(open(os.path.join(d, fn), encoding="utf-8")))
-    return out
+    r = _read_skill(ctx, stage, skill_id, fn)
+    return [] if r.get("status") == "invalid" else [r]
 
 # ────────────────────────── 触发条件求值（Round 4：条件触发从散文变机器可判） ──────────────────────────
 def evaluate_trigger(ctx, expr) -> bool:
@@ -157,7 +188,7 @@ def evaluate_trigger(ctx, expr) -> bool:
             ep = ctx.out("3-figures", "enriched_spec.json")
             if os.path.exists(ep):
                 try:
-                    data = json.load(open(ep, encoding="utf-8"))
+                    data = json.loads(Path(ep).read_text(encoding="utf-8"))
                     hit = any(bool(sc.get("physics_sim")) for sc in (data.get("enriched_scenes") or [])
                               if isinstance(sc, dict))
                 except Exception:
@@ -196,29 +227,56 @@ def evaluate_trigger(ctx, expr) -> bool:
             return False
     return True
 
-def verify_stage(ctx, stage: str) -> list:
+def verify_stage(ctx, stage: str, *, before_upload=False, before_render=False) -> list:
     """按 contracts.yaml 验证该阶段的技能凭据；返回问题列表（空=通过）。
     trigger_when 存在时先求值：未触发 → 不要求凭据（Round 4 前"条件触发"只实现了一半，
     所有条件技能不分触发与否一律要凭据）；语法错 fail-closed 暴露。"""
     problems = []
     contract = registry.stage_contract(stage)
-    for entry in contract.get("conditional_skills", []) or []:
+    entries = contract.get("conditional_skills") or []
+    if before_upload:
+        entries = [e for e in entries if not e.get("after_upload")]
+    if before_render:
+        entries = [e for e in entries if e.get("before_render")]
+    current = _latest_receipts(ctx, stage)
+    if before_render or before_upload:
+        ids = {e["skill"] for e in entries}
+        current = {k: v for k, v in current.items() if k in ids}
+    records = {sid: _read_skill(ctx, stage, sid, fn) for sid, fn in current.items()}
+    inactive_routes, required = set(), set()
+    for entry in entries:
         sid = entry["skill"]
         optional = bool(entry.get("optional"))
         tw = entry.get("trigger_when")
         if tw:
             try:
                 fired = evaluate_trigger(ctx, tw)
+                if entry.get("after_upload") and ctx.rs.data["publish"].get("uploaded"):
+                    fired = True
             except ValueError as ve:
                 problems.append(f"{sid} trigger_when 求值失败（修 contracts）: {ve}")
                 continue
             if not fired:
+                if any(atom.startswith(("route=", "route!=")) for atom in registry.parse_trigger(tw)):
+                    inactive_routes.add(sid)
                 continue    # 触发条件不成立：不要求凭据，也不要求决策
-        has_receipt = any(r.get("status") == "passed" for r in skill_receipts(ctx, stage, sid))
+        required.add(sid)
+        has_receipt = records.get(sid, {}).get("status") == "passed"
         if has_receipt:
+            for path in entry.get("receipt_outputs", []):
+                if path not in records[sid]["output_paths"]:
+                    problems.append(f"{sid} 凭据未包含必需产物: {path}")
+            for path in entry.get("receipt_inputs", []):
+                if path not in records[sid]["input_hashes"]:
+                    problems.append(f"{sid} 凭据未绑定输入: {path}，请复核后重新登记")
+            if sid == "paper-video-cover":
+                from .adapters import _find_cover
+                cover = _find_cover(ctx)
+                if not cover or cover not in records[sid]["output_paths"]:
+                    problems.append("paper-video-cover 凭据须包含本次发布选用的封面文件")
             continue
         dec = route_decision(ctx, stage, sid)
-        if dec and dec.get("decision") == "skipped" and dec.get("reason"):
+        if dec and dec.get("decision") == "skipped" and str(dec.get("reason") or "").strip():
             if entry.get("hard"):
                 problems.append(f"硬触发技能 {sid} 不接受 route-decision 豁免（contracts hard:true）——"
                                 f"必须真实产出并写 receipt: {entry.get('required_output')}")
@@ -228,23 +286,27 @@ def verify_stage(ctx, stage: str) -> list:
         else:
             problems.append(f"技能 {sid} 缺调用凭据（触发: {entry.get('trigger')}；"
                             f"产物: {entry.get('required_output')}）")
-    # 产物存在性：receipt 声称的 output_paths 必须真实存在
-    d = ctx.out("receipts", "skills")
-    if os.path.isdir(d):
-        for fn in sorted(os.listdir(d)):
-            if not fn.startswith(f"{stage}-"):
-                continue
-            r = json.load(open(os.path.join(d, fn), encoding="utf-8"))
-            for op in r.get("output_paths", []):
-                if not os.path.exists(ctx.out(op)):
-                    problems.append(f"receipt {fn} 声称的产物缺失: {op}")
-            # input_hashes 重验（体检 P1-4）：凭据所依据的输入被改 → 凭据失效
-            for ip, ih in (r.get("input_hashes") or {}).items():
-                ipf = ctx.out(ip)
-                if not os.path.exists(ipf):
-                    problems.append(f"receipt {fn} 的输入已不存在: {ip}")
-                elif sha256_file(ipf) != ih:
-                    problems.append(f"receipt {fn} 的输入已变更（凭据过期）: {ip}——重跑该技能再 resume")
+    for sid, r in records.items():
+        if sid in inactive_routes and sid not in required:
+            continue
+        fn = current[sid]
+        if r.get("status") != "passed":
+            problems.append(f"receipt {fn} 无效: {r.get('error', r.get('status'))}")
+            continue
+        for kind, paths, hashes in (("产物", r["output_paths"], r.get("output_hashes")),
+                                    ("输入", r["input_hashes"], r["input_hashes"])):
+            for rel in paths:
+                try:
+                    if not isinstance(rel, str):
+                        raise ValueError("路径必须为字符串")
+                    path = ctx.out(safe_rel_path(ctx.run_dir, rel))
+                except ValueError as exc:
+                    problems.append(f"receipt {fn} 路径无效: {exc}")
+                    continue
+                if not os.path.isfile(path):
+                    problems.append(f"receipt {fn} {kind}缺失: {rel}")
+                elif hashes is not None and hashes.get(rel) != sha256_file(path):
+                    problems.append(f"receipt {fn} 的{kind}已变更（凭据过期）: {rel}，重跑技能再 resume")
     return problems
 
 _REQ_TOKEN = re.compile(r"([\w./\-*,<>{}]+\.(?:json|md|mp4|png|html|wav))")
@@ -312,7 +374,7 @@ def verify_triggered_acceptance(ctx, stage: str) -> list:
     必须在 0-brief/brief.md 实际存在且条目数达标——"读了技能"必须留下可检查的痕迹。"""
     problems = []
     brief = ctx.out("0-brief", "brief.md")
-    txt = open(brief, encoding="utf-8").read() if os.path.exists(brief) else ""
+    txt = Path(brief).read_text(encoding="utf-8") if os.path.exists(brief) else ""
     for entry in registry.stage_contract(stage).get("conditional_skills", []) or []:
         sid = entry["skill"]
         if not any(r.get("status") == "passed" for r in skill_receipts(ctx, stage, sid)):
@@ -335,7 +397,15 @@ def list_tool_receipts(ctx, stage: str, tool: str) -> list:
     import re as _re
     pat = _re.compile(rf"^{re.escape(stage)}-{re.escape(tool)}-(\d+)\.json$")
     out = []
-    for fn in sorted(os.listdir(d)):
-        if pat.match(fn):
-            out.append(json.load(open(os.path.join(d, fn), encoding="utf-8")))
+    matches = [(int(m[1]), fn) for fn in os.listdir(d) if (m := pat.fullmatch(fn))]
+    for _, fn in sorted(matches):
+        try:
+            with open(os.path.join(d, fn), encoding="utf-8") as f:
+                r = json.load(f)
+            if (not isinstance(r, dict) or r.get("schema") != RECEIPT_SCHEMA or r.get("kind") != "tool"
+                    or r.get("stage") != stage or r.get("tool") != tool):
+                raise ValueError("工具凭据标识不匹配")
+            out.append(r)
+        except (OSError, ValueError) as exc:
+            out.append({"status": "invalid", "error": f"{fn}: {exc}"})
     return out

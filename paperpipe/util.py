@@ -23,27 +23,26 @@ def atomic_write_text(path: str, text: str, encoding: str = "utf-8") -> None:
     """先写 .partial 再原子替换，中断不会留下半截产物。"""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".partial", dir=os.path.dirname(os.path.abspath(path)))
-    with os.fdopen(fd, "w", encoding=encoding, newline="") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 def atomic_write_json(path: str, obj) -> None:
     atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
 
 def atomic_append_jsonl(path: str, event: dict) -> None:
-    """JSONL 追加走临时文件+替换，避免并发交错写坏。"""
+    """单次追加一条 UTF-8 记录。写入方持有运行锁，日志开销与历史长度无关。"""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    line = json.dumps(event, ensure_ascii=False) + "\n"
-    old = ""
-    if os.path.exists(path):
-        with open(path, "r", encoding="utf-8") as f:
-            old = f.read()
-    tmp = path + ".partial"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(old + line)
-    os.replace(tmp, path)
+    line = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+    with open(path, "ab", buffering=0) as f:
+        if f.write(line) != len(line):
+            raise OSError(f"日志写入不完整: {path}")
 
 class FileLock:
     """文件锁 + 心跳：持锁期间每 heartbeat 秒 touch 一次 mtime；
@@ -71,8 +70,10 @@ class FileLock:
                     if age > self.stale:
                         os.unlink(self.path)  # 心跳停止的过期锁，抢占
                         continue
-                except OSError:
+                except FileNotFoundError:
                     continue
+                except OSError:
+                    pass  # 仍被占用的过期锁也必须服从等待上限
                 if time.time() >= deadline:
                     return False
                 time.sleep(0.3)
@@ -122,6 +123,37 @@ def find_ffmpeg(root: str):
     from shutil import which
     return which("ffmpeg")
 
+def normalize_source(src: str) -> str:
+    """把常见 arXiv 地址归一为带版本号的 ID，本地路径固定在 init 时的目录。"""
+    import re
+    match = re.fullmatch(
+        r"(?:(?:https?://)?(?:(?:www|export)\.)?arxiv\.org/(?:abs|pdf|e-print)/|arxiv:)?"
+        r"(\d{4}\.\d{4,5}(?:v\d+)?)(?:\.pdf)?/?(?:[?#].*)?", src.strip(), re.I)
+    if match and not os.path.exists(src) and ("/" in src or not src.lower().endswith(".pdf")):
+        return match[1].lower()
+    return os.path.abspath(os.path.expanduser(src))
+
+def source_files(src: str) -> dict[str, str]:
+    """相对路径 → 真实输入路径。目录复制与指纹必须遍历完全相同的文件。"""
+    if os.path.isfile(src):
+        return {os.path.basename(src): src}
+    files = {}
+    if os.path.isdir(src):
+        for base, dirs, names in os.walk(src):
+            dirs[:] = sorted(d for d in dirs if d not in (".git", "node_modules", "__pycache__")
+                             and not os.path.islink(os.path.join(base, d)))
+            for name in sorted(names):
+                path = os.path.join(base, name)
+                if os.path.isfile(path) and not os.path.islink(path):
+                    files[os.path.relpath(path, src).replace("\\", "/")] = path
+    return files
+
+def generated_media(rel: str) -> bool:
+    """宽泛的源码 glob 不能把本次预览、合成输出或母带作为下次的输入。"""
+    return (rel.startswith(("4-video/preview/", "3-figures/asset_previews/"))
+            or rel in ("4-video/render-raw.mp4", "4-video/audio_master.wav",
+                       "4-video/final.mp4", "5-video-final/final.mp4"))
+
 def source_kind(src: str) -> str:
     """输入源类型（acquire 触发谓词与 AcquireAdapter.plan 共用，避免两处判定漂移）。"""
     import re as _re
@@ -143,8 +175,8 @@ def safe_rel_path(base: str, p: str) -> str:
     norm = os.path.normpath(raw).replace("\\", "/")
     if norm == ".." or norm.startswith("../") or norm.startswith("/") or ":" in norm.split("/")[0]:
         raise ValueError(f"路径越界运行目录: {p}")
-    full = os.path.abspath(os.path.join(base, norm))
-    base_abs = os.path.abspath(base)
+    full = os.path.realpath(os.path.join(base, norm))
+    base_abs = os.path.realpath(base)
     if os.path.commonpath([full, base_abs]) != base_abs:
         raise ValueError(f"路径越界运行目录: {p}")
     return norm

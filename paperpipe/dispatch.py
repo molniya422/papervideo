@@ -11,7 +11,6 @@ handoff 信封由 runner 的 ensure_stage_handoffs 创建；调度器只做决�
 """
 from __future__ import annotations
 
-import os
 from . import handoff, registry
 
 
@@ -45,28 +44,14 @@ def topo_order(stage: str) -> list:
     return order
 
 
-def _handoff_id(ctx, stage: str, role: str) -> str:
-    """按 runner 的命名规则推导 handoff_id。"""
-    items = plan(stage)
-    idx = next(i for i, h in enumerate(items) if h["role"] == role) + 1
-    return f"{ctx.rs.data['run_id']}-{stage}-{role}-{idx:02d}"
-
-
 def states(ctx, stage: str) -> dict:
-    """role -> 状态（passed/running/waiting_for_review/pending/failed/missing）。"""
-    out = {}
-    for h in plan(stage):
-        hid = _handoff_id(ctx, stage, h["role"])
-        try:
-            out[h["role"]] = handoff.get_state(ctx, hid)
-        except (FileNotFoundError, KeyError, ValueError):
-            out[h["role"]] = "missing"
-    return out
+    """role -> 当前状态。stale 表示已通过但凭据或产物发生变更。"""
+    return handoff.stage_status(ctx, stage)[0]
 
 
-def next_actionable(ctx, stage: str) -> list:
+def next_actionable(ctx, stage: str, *, current=None) -> list:
     """现在可以派发的角色：自身非 passed/running，且所有 depends_on 已 passed。"""
-    st = states(ctx, stage)
+    st = current if current is not None else states(ctx, stage)
     ready = []
     for h in plan(stage):
         role = h["role"]
@@ -78,9 +63,9 @@ def next_actionable(ctx, stage: str) -> list:
     return ready
 
 
-def blockers(ctx, stage: str) -> dict:
+def blockers(ctx, stage: str, *, current=None) -> dict:
     """role -> 未满足的依赖列表（仅针对非 passed 的 handoff）。"""
-    st = states(ctx, stage)
+    st = current if current is not None else states(ctx, stage)
     out = {}
     for h in plan(stage):
         role = h["role"]
@@ -95,9 +80,9 @@ def blockers(ctx, stage: str) -> dict:
 def report(ctx, stage: str) -> dict:
     """调度报告：顺序、状态、下一步可派、卡点、批次数（同层可并行的组）。"""
     order = topo_order(stage)
-    st = states(ctx, stage)
+    st, issues = handoff.stage_status(ctx, stage)
     # 分层（同层 = 可并行）
-    items = {h["role"]: h for h in plan(stage)}
+    items = handoff.stage_plan(ctx, stage)
     depth = {}
     for role in order:
         deps = items[role].get("depends_on") or []
@@ -106,14 +91,15 @@ def report(ctx, stage: str) -> dict:
     for role in order:
         waves.setdefault(depth[role], []).append(role)
     strips = []
-    for h in plan(stage):
-        rp = registry.agents() and next(
-            (a for a in registry.agents() if a["id"] == h["role"]), {})
+    prompts = {a["id"]: a.get("system_prompt") for a in registry.agents()}
+    for h in items.values():
         strips.append({
             "role": h["role"],
+            "handoff_id": h["handoff_id"],
+            "problems": issues.get(h["role"], []),
             "depends_on": h.get("depends_on") or [],
             "state": st.get(h["role"], "missing"),
-            "system_prompt": (rp or {}).get("system_prompt"),
+            "system_prompt": prompts.get(h["role"]),
             "outputs": h.get("output_paths") or [],
         })
     return {
@@ -121,8 +107,8 @@ def report(ctx, stage: str) -> dict:
         "order": order,
         "waves": [waves[k] for k in sorted(waves)],
         "states": st,
-        "next_actionable": next_actionable(ctx, stage),
-        "blockers": blockers(ctx, stage),
+        "next_actionable": next_actionable(ctx, stage, current=st),
+        "blockers": blockers(ctx, stage, current=st),
         # 无 handoff_plan 的阶段 vacuous=True（否则 agents 命令对 intake 等阶段误报 exit 2）
         "all_passed": (all(v == "passed" for v in st.values()) if st else True),
         "handoffs": strips,
@@ -138,7 +124,8 @@ def format_report(rep: dict) -> str:
     for h in rep["handoffs"]:
         dep = f" ← {', '.join(h['depends_on'])}" if h["depends_on"] else ""
         sp = h["system_prompt"] or "—"
-        lines.append(f"  {h['role']:18s} {h['state']:18s} prompt={sp}{dep}")
+        lines.append(f"  {h['role']:18s} {h['state']:18s} {h['handoff_id']} prompt={sp}{dep}")
+        lines.extend("    " + message for message in h["problems"])
     if rep["next_actionable"]:
         lines.append("现在可派: " + ", ".join(rep["next_actionable"]))
     if rep["blockers"]:
